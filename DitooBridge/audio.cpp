@@ -82,10 +82,6 @@ bool requested() {
 
 void gapCallback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
   switch(event) {
-    case ESP_BT_GAP_READ_REMOTE_NAME_EVT:
-      if (p->read_rmt_name.stat==ESP_BT_STATUS_SUCCESS && isDitoo(p->read_rmt_name.bda))
-        Serial.printf("HFP device=%.28s\n",(char*)p->read_rmt_name.rmt_name);
-      break;
     case ESP_BT_GAP_CFM_REQ_EVT:
       esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda, requested() && isDitoo(p->cfm_req.bda));
       break;
@@ -166,7 +162,6 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
       if (c.state==ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
         hadLink=true;
         linkedAt=millis();
-        esp_bt_gap_read_remote_name(peer);
       }
       Serial.printf("HFP link=%d feat=%lx\n",c.state,(unsigned long)c.peer_feat);
       if (c.state==ESP_HF_CONNECTION_STATE_DISCONNECTED) { enabled=false; stopRequest=true; }
@@ -193,18 +188,12 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
       audio=a.state;
       break;
     }
-    case ESP_HF_VOLUME_CONTROL_EVT:
-      if (isDitoo(p->volume_control.remote_addr))
-        Serial.printf("HFP gain type=%d value=%d\n",int(p->volume_control.type),p->volume_control.volume);
-      break;
     case ESP_HF_PKT_STAT_NUMS_GET_EVT:
       if(stage==Stage::Running) goodFrames=p->pkt_nums.rx_correct;
       Serial.printf("HFP packets rx=%u correct=%u bad=%u none=%u lost=%u tx=%u discarded=%u\n",
         unsigned(p->pkt_nums.rx_total),unsigned(p->pkt_nums.rx_correct),unsigned(p->pkt_nums.rx_err),
         unsigned(p->pkt_nums.rx_none),unsigned(p->pkt_nums.rx_lost),
         unsigned(p->pkt_nums.tx_total),unsigned(p->pkt_nums.tx_discarded)); break;
-    case ESP_HF_BCS_RESPONSE_EVT: Serial.printf("HFP selected=%d\n",p->bcs_rep.mode); break;
-    case ESP_HF_WBS_RESPONSE_EVT: Serial.printf("HFP offer=%d\n",p->wbs_rep.codec); break;
     case ESP_HF_CIND_RESPONSE_EVT:
       esp_hf_ag_cind_response(p->cind_rep.remote_addr, ESP_HF_CALL_STATUS_NO_CALLS,
         ESP_HF_CALL_SETUP_STATUS_IDLE,ESP_HF_NETWORK_STATE_AVAILABLE,4,
@@ -331,6 +320,14 @@ bool audioBegin() {
   return ready;
 }
 bool audioBusy() { return musicLink || stage!=Stage::Idle; }
+bool releaseMenuAudio(){
+  if(audioBusy() || slc || audio || enabled || hfpRequested || hfpReady ||
+     musicReady || musicState || tgtInit || tgtLink)return false;
+  if(clockTick && (esp_timer_is_active(clockTick) || esp_timer_delete(clockTick)!=ESP_OK))return false;
+  clockTick=nullptr;
+  ready=false;
+  return true;
+}
 bool audioVerified() {
   // Ignore the audio start and the 0.9-1.75 s local chime.
   return goodFrames>=50 && postTonePeak>80 && postToneSamples>=24;

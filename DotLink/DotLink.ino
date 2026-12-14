@@ -11,7 +11,7 @@
 #include <esp32-hal-bt.h>
 #include <esp_system.h>
 
-// Work queued by a physical Ditoo lever. BLE and the call only share a ticket.
+// Only a physical Ditoo lever can arm a call. A work boot is the fallback.
 // A crash, power cycle or a repeated page can never re-run a command.
 enum Work : uint8_t { Idle, Call, Transport, Local, Login, Negotiate, Public, Profile, Loopback, Simulation, ResumeStop };
 struct NextBoot { uint32_t check; uint16_t ticket; uint8_t mode, result; };
@@ -101,6 +101,12 @@ static bool recentClock(){
   uint32_t now=uint32_t(time(nullptr));
   return synchronizedAt>baseline && now>=synchronizedAt && now-synchronizedAt<1800;
 }
+static void waitForClock(){
+  for(int j=0;j<330 && !synced;j++){
+    if(triesNtp<3 && int32_t(millis()-nextNtp)>=0)startClock();
+    delay(50);
+  }
+}
 static bool joinNetwork(bool idle,bool local,bool resuming) {
   bool warm=esp_reset_reason()==ESP_RST_SW && wifiSearch.cached();
   WiFi.persistent(false);
@@ -127,10 +133,7 @@ static bool joinNetwork(bool idle,bool local,bool resuming) {
   }
   if(!synced || (idle && !resuming))startClock();
   // A deferred STOP requires a verified clock, just like foreground HTTPS.
-  if(!idle || resuming)for(int j=0;j<330 && !synced;j++){
-    if(triesNtp<3 && int32_t(millis()-nextNtp)>=0)startClock();
-    delay(50);
-  }
+  if(!idle || resuming)waitForClock();
   Serial.printf("DL INIT warm=%d time=%d ready_ms=%u\n",warm,int(synced.load()),millis());
   return synced && time(nullptr)>1767225600;
 }
@@ -167,6 +170,64 @@ static bool menuReady=false, localReady=false, primed=false, retryCleanup=false;
 static uint32_t nextPoll=0,nextNet=0;
 // The speaker clock is independent. NTP is used only for TLS and expiry.
 void showStatusPage(){nextPoll=0;}
+
+// Keep the associated station. Return the menu's Bluedroid pools and BLE
+// memory to the heap before allocating TLS. Only one owner of BT at a time.
+// Before any network operation the only durable outcome is an idle boot.
+static void runFromMenu(Work mode,uint16_t ticket){
+  if(mode!=Simulation && (mode!=Call || !ticket))return;
+  const uint32_t origin=millis();
+  noteAttempt(mode,CallEnd::Pending);
+  queueItem={0,ticket,Idle,2};
+  queueItem.check=seal(queueItem);
+  const uint32_t idleBytes=heap_caps_get_free_size(MALLOC_CAP_8BIT);
+  if(!menuReady || pendingHangup() ||
+     !releaseMenuAudio() || !releaseMenuBluetooth()){
+    Serial.println("DL HANDOFF cold=1 reason=state");
+    restartFor(mode,ticket);
+    return;
+  }
+  menuReady=localReady=false;
+  WiFi.setAutoReconnect(false);
+  // Preserve the existing cancellation window, overlapping radio teardown.
+  while(millis()-origin<100)delay(5);
+  const uint32_t bytes=heap_caps_get_free_size(MALLOC_CAP_8BIT);
+  const uint32_t block=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  Serial.printf("DL HANDOFF idle=%u bytes=%u block=%u ms=%u\n",idleBytes,bytes,block,millis()-origin);
+  if(usbCancelled() || digitalRead(0)==LOW){
+    noteAttempt(mode,CallEnd::Cancel);
+    restartFor(Idle,ticket,2);
+    return;
+  }
+  // A fragmented heap takes the proven boot path. Never try a second
+  // path once the first profile request or media operation has begun.
+  if(bytes<126000 || block<65536 || WiFi.status()!=WL_CONNECTED ||
+     (mode==Call && !serviceReady())){
+    Serial.println("DL HANDOFF cold=1 reason=resources");
+    restartFor(mode,ticket);
+    return;
+  }
+  if(mode==Simulation){
+    const bool ok=localPair(true);
+    Serial.printf("DL LOCAL passed=%d\n",ok);
+    restartFor(Idle);
+    return;
+  }
+  // A long idle session can outlive the 30-minute clock guarantee. Use
+  // the existing bounded NTP path on demand without reassociating Wi-Fi.
+  if(!recentClock()){
+    synced=false;
+    triesNtp=0;
+    startClock();
+    waitForClock();
+  }
+  bool ok=false;
+  if(usbCancelled() || digitalRead(0)==LOW)noteAttempt(Call,CallEnd::Cancel);
+  else if(!serviceReady())noteAttempt(Call,notReady());
+  else if(requestWait() || pendingHangup())noteAttempt(Call,CallEnd::Cleanup);
+  else ok=dialFromMenu(false,origin);
+  restartFor(Idle,ticket,ok?1:2);
+}
 
 // Reuse a short burst of BLE exchanges. Leave regular idle windows for
 // the Divoom app, and always disconnect before a local test or reboot.
@@ -230,7 +291,8 @@ static void menuStep(){
     uint16_t tag=0;
     if(pollDot(net,id,3,confirm,tag) && tag==id && (confirm==9 || confirm==10) && serviceReady()){
       Serial.printf("DL ARM lever id=%u\n",id);
-      restartFor(Call,id);
+      runFromMenu(Call,id);
+      return;
     }
     noteAttempt(Call,serviceReady()?CallEnd::Unconfirmed:notReady());
     Serial.println("DL USER_STOP before_connect");
@@ -263,8 +325,10 @@ void setup(){
   const bool resuming=work.mode==ResumeStop;
   if(resuming)work.mode=Idle;
   if(work.mode!=Idle)btMemRelease(BT_MODE_BLE);
-  delay(150);
-  Serial.printf("DL BOOT v=38 mode=%u\n",work.mode);
+  // The UART settling delay belongs to interactive boots. A lever call
+  // and its local simulation can start associating immediately.
+  if(work.mode!=Call && work.mode!=Simulation)delay(150);
+  Serial.printf("DL BOOT v=43 mode=%u\n",work.mode);
   pinMode(0,INPUT_PULLUP);
   const bool bench=work.mode==Loopback || work.mode==Simulation || work.mode==Local;
   ready=joinNetwork(work.mode==Idle,bench,resuming);
@@ -373,7 +437,7 @@ void loop(){
     else if(!strcmp(cmd,"NEGOTIATE") && ready)restartFor(Negotiate);
     else if(!strcmp(cmd,"DRY") && stationUp)restartFor(Local);
     else if(!strcmp(cmd,"PROFILE") && ready)restartFor(Profile);
-    else if(!strcmp(cmd,"SIM") && stationUp)restartFor(Simulation);
+    else if(!strcmp(cmd,"SIM") && stationUp)runFromMenu(Simulation,0);
     else if(!strcmp(cmd,"LOOP") && stationUp)restartFor(Loopback);
     else if(!strcmp(cmd,"NET") && ready)restartFor(Transport);
     else if(!strcmp(cmd,"PUBLIC") && ready)restartFor(Public);

@@ -91,12 +91,13 @@ static const u8 tile[16][8] = {
     {0x02,0x22,0x00,0x02,0x22,0x00,0x02,0x20},
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
 };
-/* Palette 8 follows ESP32 Wi-Fi. 9 is the bridge heartbeat. */
+/* Top left is the DOT handset. Its colour follows the local call state
+ * even when the stock Bluetooth overlay is absent. */
 static const u8 status[16][8] = {
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x99,0x00,0x00,0x00,0x88,0x88,0x80},
-    {0x00,0x99,0x00,0x00,0x08,0x00,0x00,0x08},
-    {0x00,0x00,0x00,0x00,0x00,0x08,0x88,0x00},
+    {0x00,0x99,0x99,0x00,0x00,0x00,0x00,0x00},
+    {0x09,0x99,0x99,0x90,0x00,0x88,0x88,0x80},
+    {0x99,0x90,0x09,0x99,0x08,0x00,0x00,0x08},
+    {0x99,0x00,0x00,0x99,0x00,0x08,0x88,0x00},
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
     {0x00,0x00,0x11,0x11,0x11,0x11,0x00,0x00},
     {0x00,0x11,0x11,0x11,0x11,0x11,0x11,0x00},
@@ -180,7 +181,9 @@ void dot_present(u8 *frame) {
     if (m) {
         u32 view=m->view, peer=m->peer, tag=view&0xffff0000U;
         u32 prev=view&255;
-        if (!prev || !page) {
+        /* Leaving a call consumes the old heartbeat, even on quick cancel.
+         * The home handset must wait for a new exchange after hangup. */
+        if (!prev || !page || (prev>=9 && page==1)) {
             m->seen=peer;
             m->age=255;
         } else if (peer!=m->seen) {
@@ -194,6 +197,9 @@ void dot_present(u8 *frame) {
                 if (!tag) tag=0x10000;
             }
             if ((peer&0xffff0000U)==tag) result=(peer>>2)&3;
+            /* A pull while still waiting for the bridge must not become
+             * a delayed dial after it comes back. Only view 9 can arm it. */
+            if (call && !result && ((prev==1 && !(flags&1)) || prev==10)) result=2;
             if (ticks>=180 || result || prev==pending+1) page=pending+1;
             if (call && result==3) {
                 /* SCO active on this handset. Do not mask a completed call. */
@@ -224,9 +230,9 @@ void dot_present(u8 *frame) {
         u32 c=(x&1) ? v&15 : v>>4;
         if (voice && y<8 && c==2) c=result ? (result==1?7:4) : ((ticks&4)?3:2);
         if (page==1 || call) {
-            if (call && c==9) c=result==1?7:result==2?4:3;
+            if (call && c==9) c=talking?7:result==2?4:result==1?6:3;
             if (call && c==8) c=0;
-            if (c==9) c=flags ? 7 : ((ticks&4)?3:5);
+            if (c==9) c=(flags&1) ? 7 : 3;
             if (c==8) c=(flags&1)?8:5;
             if (c==2 && y==8 && (ticks&31)<2) c=0;
         }

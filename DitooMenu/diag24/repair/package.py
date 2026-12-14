@@ -6,9 +6,9 @@ from build_package import build,crc_code,validate_stock,u32,CODE,STOCK_SHA
 if not __debug__: raise RuntimeError("Package validation requires Python assertions")
 
 BASE=ROOT.parents[1]/'vendor-firmware/24020-test.MVA'
-BLOB=ROOT.parents[2]/'firmware/Ditoo-1.9.1.d2patch'
+BLOB=ROOT.parents[2]/'firmware/Ditoo-1.9.4.d2patch'
 MARKER=b'D2PAIR'
-PARTS=tuple("""back.bin cache_size.bin cache_zero.bin clear.bin dispatch.bin hf_ready.bin image.bin mic.bin present.bin pump.bin repair.bin root.bin sco_rx.bin sco_tx_a.bin sco_tx_b.bin sco_tx_c.bin symbols.txt usb.bin usb_reply.bin usb_rx.bin usb_task.bin usb_tx.bin volume.bin""".split())
+PARTS=tuple("""back.bin cache_size.bin cache_zero.bin clear.bin dispatch.bin gain_mode.bin gain_send.bin hf_ready.bin image.bin mic.bin present.bin pump.bin reconnect.bin repair.bin root.bin sco_rx.bin sco_tx_a.bin sco_tx_b.bin sco_tx_c.bin symbols.txt usb.bin usb_reply.bin usb_rx.bin usb_task.bin usb_tx.bin volume.bin""".split())
 
 def pack(directory):
     io_file=io.BytesIO()
@@ -18,7 +18,7 @@ def pack(directory):
             archive.writestr(item,(directory/name).read_bytes())
     return io_file.getvalue()
 
-PATCH_SHA='befddcd218315de8b0d3c78156eb5a7177492decd83713fdceea7fb86b3a134d'
+PATCH_SHA='80c6e71e286a19eafbfc902f8519534c72824c63386ee6bf590f82e2037fa1b7'
 
 def parts():
     raw=BLOB.read_bytes()
@@ -67,6 +67,9 @@ def assemble(stock, address, data):
              'usb_rx':(0x799c2,'49fd8c23'), 'usb_tx':(0x799e0,'49008a17'),
              'usb_reply':(0x38ef8,'3a6fb0bc'), 'usb_task':(0x475f0,'49001748')}
     voice_patches={
+        'gain_mode':(0x23a18,'49ff9c30','dot_volume_mode'),
+        'gain_send':(0x135b0,'49080671','dot_send_gain'),
+        'reconnect':(0x7e016,'49044199','dot_link_busy'),
         'hf_ready':(0x14d0c,'2e005228','hf_ready'),
         'mic':(0x22b80,'490278ae','observe_mic'),
         'sco_rx':(0x7d570,'4be00801','observe_rx'),
@@ -101,6 +104,16 @@ def assemble(stock, address, data):
         assert 0x1c8300<=syms[target]<len(code)
         assert code[site:site+4]==struct.pack('>I',0x49000000|((syms[target]-site)//2))
     assert syms['stock_meter']==0x71cdc and syms['stock_sco_send']==0x1142ce
+    assert syms['stock_link_busy']==0x106348 and syms['stock_send_gain']==0x114292
+    assert original[0x106348:0x106354].hex()=='fc4184c0f08185293ea85574'
+    assert original[0x7e01a:0x7e034].hex()=='c01746000181580009444906ba5c3e085238441007d049fca44a'
+    assert original[0x135ac:0x135b4].hex()=='0003018c49080671'
+    assert original[0x14bbc:0x14bc2].hex()=='84003c0fdd88'
+    assert original[0x14bf0:0x14bf8].hex()=='2e07a5a749007708'
+    assert original[0x17278:0x1727e].hex()=='3c0de955dd9e'
+    assert original[0x23a1c:0x23a24].hex()=='5a0807103e67a5a8'
+    assert original[0x23a3c:0x23a40].hex()=='3e67a5a7'
+    assert original[0x31b58:0x31b64].hex()=='00208063ae8100208064ae87'
     assert original[0x15e740]==0x16 and syms['stock_menu_button']==u32(original,0x15e750)
     assert u32(code,0x15e750)==syms['dot_volume_key']
     assert 0x1c8300<=syms['dot_volume_key']<0x1c8300+len(usb)
@@ -117,7 +130,7 @@ def assemble(stock, address, data):
     assert original[0x84c02:0x84c06].hex().endswith('9300')
     assert u32(original,0xb4)==u32(original,0x100b4)==0x1f0000
     # Preserve the known glyphs without requiring obsolete firmware images.
-    art_sha={'tile': 'c0743e72e9af792df0392e6469efd7ca21c5f93ad2d6456977f36fe4b38bb2bc', 'status': '239177cf9263ae5395008844ddaabf9ee2e4361b503bb3eaf499fddbcf7f2825', 'sound': 'ffc04bebb5c670f78a5d56e17a5d499a2476a81421d9e7ff93fb995e51b0066a', 'battery': 'c2d8ad5b79bd12a3453b51db28cfc6e19ab45bf54f497bf9ee2d54b600b1bf2c', 'mic_icon': '77640b0202483e3288fba1aa08fd3be4bbfc7798e3a57bdde52cfb9d5dbfd38a'}
+    art_sha={'tile': 'c0743e72e9af792df0392e6469efd7ca21c5f93ad2d6456977f36fe4b38bb2bc', 'status': '60107e19be28020946bbb829d6ab2ed3d814d7df4708feb9e0b03c4b39e0bc74', 'sound': 'ffc04bebb5c670f78a5d56e17a5d499a2476a81421d9e7ff93fb995e51b0066a', 'battery': 'c2d8ad5b79bd12a3453b51db28cfc6e19ab45bf54f497bf9ee2d54b600b1bf2c', 'mic_icon': '77640b0202483e3288fba1aa08fd3be4bbfc7798e3a57bdde52cfb9d5dbfd38a'}
     for name in ('tile','status','sound','battery','mic_icon'):
         start=syms[name]
         assert 0x1c9000<=start<=len(code)-128
@@ -160,7 +173,7 @@ def verified_kind(raw,stock_path=BASE):
     expected=assemble(stock_path.read_bytes(),raw[position:position+6],data)
     if raw!=expected:
         raise ValueError('Image differs from the verified patch and stock combination')
-    return 'menu-1.9.1'
+    return 'menu-1.9.4'
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

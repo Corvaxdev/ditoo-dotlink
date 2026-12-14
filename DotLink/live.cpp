@@ -38,10 +38,40 @@ struct CallStats {
  int create,attach,stop;
  CallEnd reason;
  uint32_t input,after,late,maxLate;
+ int primary;
+ uint32_t opens;
+ Playout audio;
 };
-constexpr uint32_t statsMagic=0x5D277E32;
+constexpr uint32_t statsMagic=0x5D277E42;
 RTC_NOINIT_ATTR CallStats voiceStats,localStats;
+struct Failure {
+ uint32_t magic,stage;
+ CallEnd reason;
+ int primary,create,attach,stop;
+ uint32_t phase,retry;
+};
+RTC_NOINIT_ATTR Failure previousFailure;
+// Monotonic timestamps. Report offsets from the handoff or the call boot.
+// SIM and the idle boot must not erase the last real setup timings.
+struct StartupTimes {
+ uint32_t net,dot,offer,create,rtc,attach,bt,hfp;
+ HfpTimes radio;
+ uint32_t ready,origin;
+};
+RTC_NOINIT_ATTR StartupTimes startup;
+static unsigned linkPhase(const HfpTimes &t){
+ return t.sco?4:t.vra?3:t.slc?2:t.acl?1:0;
+}
 void resetStats(CallStats &r,uint32_t kind){
+ if(&r==&voiceStats){
+   // A second pull must not erase the only evidence of a failed first call.
+   // Ignore the preflight placeholders recorded for an in-progress handoff.
+   if(r.magic==statsMagic && r.kind==1 && !r.ok && r.stage<=8 &&
+      r.reason!=CallEnd::Cancel && (r.stage || r.reason!=CallEnd::Pending))
+     previousFailure={statsMagic,r.stage,r.reason,r.primary,r.create,r.attach,r.stop,
+                      linkPhase(startup.radio),startup.radio.retry};
+   startup={};
+ }
  r={};r.kind=kind;r.stage=1;r.magic=statsMagic;
 }
 uint8_t expected[32];
@@ -76,6 +106,21 @@ void failedAlloc(size_t n,uint32_t caps,const char*){
  // This callback can run on a small controller/wifi stack. Avoid formatted
  // output, nested allocation or taking the serial lock on the failure path.
 }
+// Drain both local peers in SIM and the incoming RTP queue on a call.
+// Only leave early with sustained headroom for the controller and stack.
+struct RadioDrain {
+ uint32_t start=millis(),sample=start,stable=0;
+ bool waiting(){
+   const uint32_t now=millis();
+   if(now-start>=420)return false;
+   if(now-sample<10)return true;
+   sample=now;
+   if(heap_caps_get_free_size(MALLOC_CAP_8BIT)<93440 ||
+      heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<28672)stable=0;
+   else ++stable;
+   return stable<10 || now-start<110;
+ }
+};
 bool startBt(){
  heap_caps_register_failed_alloc_callback(failedAlloc);
  if(!heap_caps_check_integrity_all(false)){Serial.println("DL FAIL heap");return false;}
@@ -83,13 +128,17 @@ bool startBt(){
  mem("bt");
  // The controller briefly stalls the shared radio. Let queued Wi-Fi frames
  // drain before Bluedroid starts allocating its pools on core 0.
- uint32_t started=millis(),stable=0;
+ uint32_t started=millis(),stable=0,ample=0;
  while(millis()-started<1800){
    delay(12);
    size_t avail=heap_caps_get_free_size(MALLOC_CAP_8BIT);
-   if(avail<77600 || heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<14500)stable=0;
-   else if(++stable>=10 && millis()-started>=380)break;
+   size_t block=heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+   stable=avail>=77600 && block>=14500 ? stable+1 : 0;
+   ample=avail>=79000 && block>=28672 ? ample+1 : 0;
+   uint32_t elapsed=millis()-started;
+   if((ample>=12 && elapsed>=150) || (stable>=10 && elapsed>=380))break;
  }
+ Serial.printf("DL WAIT controller_ms=%u\n",millis()-started);
  mem("bt-drained");
  if(stable<10){Serial.println("DL LOW wait_bt");return false;}
  if(esp_bluedroid_init()!=ESP_OK)return false;
@@ -392,12 +441,13 @@ bool localPair(bool audio){
    mem("local_paired");
    // Give both ICE agents a chance to release their candidate buffers.
    // In the live call this also runs during the HTTPS attach.
-   now=millis();
-   while(!caller.failed && !listener.failed && millis()-now<420){
+   RadioDrain drain;
+   while(!caller.failed && !listener.failed && drain.waiting()){
      esp_peer_main_loop(caller.peer);
      esp_peer_main_loop(listener.peer);
      delay(1);
    }
+   Serial.printf("DL WAIT drain_ms=%u\n",millis()-drain.start);
    mem("local_settled");
    if(caller.failed || listener.failed || ESP.getFreeHeap()<90800 || !startBt() || !hfpInit()){
      Serial.println("DL LOCAL driver_failed");
@@ -440,7 +490,7 @@ bool localPair(bool audio){
    bool sco=benchScoFinish() && floor>=6500 && low8>=3500;
    if(caller.sentMic)localStats.stage=8;
    caller.snapshot(localStats);localStats.ms=millis()-now;
-   hfpClose();releaseBt();
+   hfpClose(&localStats.audio);releaseBt();
    mem("local_released");
    bool exact=!caller.failed && !listener.failed && caller.tx==listener.tx &&
               caller.matched==caller.tx && listener.matched==caller.tx &&
@@ -592,11 +642,19 @@ __attribute__((noinline)) bool requestVoice(VoicePeer& c,Session& s,SecureBlock 
  {
    Exchange response(11264);
    mem("before_create");
-   if(!response.response.data || ESP.getFreeHeap()<58000){Serial.println("DL LOW BEFORE_CREATE");return false;}
+   // A live TLS channel already owns its record buffers. Under pressure
+   // release it BEFORE sending anything and retain the cold handshake gate.
+   if(s.channel && (ESP.getFreeHeap()<28000 || ESP.getMaxAllocHeap()<12288 ||
+                    millis()-s.idleSince>3900))s.closeChannel();
+   if(!response.response.data || (!s.channel && ESP.getFreeHeap()<58000)){Serial.println("DL LOW BEFORE_CREATE");return false;}
    if(doorClosed())return false;
    voiceStats.stage=3;
    const int rc=response.request(path,body.data,&s);
+   voiceStats.opens=s.opens;
    body.clear();
+   // The large SDP response will be released before ICE. Keep its temporary
+   // allocation out of the decision on carrying TLS across that stage.
+   if(ESP.getFreeHeap()<24000)s.closeChannel();
    voiceStats.create=rc;
    Serial.printf("DL CREATE http=%d\n",rc);
    if(rc>=300 && rc<500)return false;
@@ -616,6 +674,7 @@ __attribute__((noinline)) bool requestVoice(VoicePeer& c,Session& s,SecureBlock 
    if(!rememberCall(s,response.call,millis()))return false;
    if(rc<200 || rc>=300)return false;
  }
+ if(ESP.getFreeHeap()<34000)s.closeChannel();
  const char *audio=strstr(answer.data,"\nm=audio ");
  bool secure=audio && strncmp(audio+9,"0 ",2) && !strstr(answer.data,"\na=inactive") &&
         strstr(answer.data,"a=ice-ufrag:") && strstr(answer.data,"a=ice-pwd:") && pinSdp(answer.data);
@@ -650,7 +709,9 @@ __attribute__((noinline)) bool attachVoice(VoicePeer &c,Session &s){
  };
  if(xTaskCreatePinnedToCore(pump,"dot-udp",5120,&c,2,nullptr,1)!=pdPASS)return false;
  voiceStats.stage=5;
+ s.keep=false; // Last setup request. Release TLS before starting Bluetooth.
  int attached=link.request(path,"",&s);
+ voiceStats.opens=s.opens;
  voiceStats.attach=attached;
  int running=1;
  pumping.compare_exchange_strong(running,2);
@@ -671,12 +732,21 @@ __attribute__((noinline)) bool attachVoice(VoicePeer &c,Session &s){
 __attribute__((noinline)) bool establish(VoicePeer &c){
  Session s;
  {
-   if(doorClosed()||!loadBoundSession(s,true)||doorClosed())return false;
+   if(doorClosed())return false;
+   s.keep=true;
+   bool loaded=loadBoundSession(s,true);
+   voiceStats.primary=s.primaryHttp;
+   voiceStats.opens=s.opens;
+   if(!loaded||doorClosed())return false;
+   if(ESP.getFreeHeap()<63000 || ESP.getMaxAllocHeap()<24576)s.closeChannel();
+   startup.dot=millis();
    voiceStats.stage=2;
    if(!c.init()||doorClosed())return false;
+   startup.offer=millis();
    // Allocate after account lookup and local peer setup, before creating a call.
    SecureBlock answer(2600);
    if(!requestVoice(c,s,answer))return false;
+   startup.create=millis();
    if(doorClosed())return false;
    esp_peer_msg_t msg={};
    msg.type=ESP_PEER_MSG_TYPE_SDP;msg.data=(uint8_t*)answer.data;msg.size=strlen(answer.data);
@@ -689,6 +759,7 @@ __attribute__((noinline)) bool establish(VoicePeer &c){
    }
    mem("media");
    if(!certOK || !c.connected || !c.pcmu || c.failed || doorClosed())return false;
+   startup.rtc=millis();
  }
  return !doorClosed() && attachVoice(c,s);
 }
@@ -716,9 +787,11 @@ bool startAudio(VoicePeer &c){
  return state==1 && !c.failed;
 }
 bool speak(VoicePeer &c){
+ startup.bt=millis();
  voiceStats.stage=6;mem("before_voice");
  if(ESP.getFreeHeap()<90800){Serial.println("DL LOW BLUETOOTH");return false;}
  if(!startAudio(c))return false;
+ startup.hfp=millis();
  voiceStats.stage=7;mem("audio_ready");
  if(ESP.getFreeHeap()<10500 || doorClosed() || !hfpOpen())return false;
  c.nextPacket=millis();
@@ -726,11 +799,11 @@ bool speak(VoicePeer &c){
  uint32_t previousRx=c.rx,lastInbound=c.nextPacket;
  CallEnd reason=CallEnd::Peer;
  while(!doorClosed() && !c.failed && c.connected && c.pcmu && certOK){
-   CallEnd link=hfpPump();
+   CallEnd link=hfpPump(startup.radio);
    if(link!=CallEnd::Pending){reason=link;break;}
    esp_peer_main_loop(c.peer);
    uint32_t now=millis();
-   if(hfpTalking() && !liveStart){liveStart=now;voiceStats.stage=8;}
+   if(hfpTalking() && !liveStart){startup.ready=liveStart=now;voiceStats.stage=8;}
    if(c.failed || !c.connected || !c.pcmu || !certOK || doorClosed())break;
    // No call-duration limit. Count every received audio packet, including
    // silence. A dead inbound path can otherwise keep sending the mic over
@@ -774,8 +847,32 @@ void printCallStats(){
        r.kind,r.stage,r.create,r.attach,r.stop,r.tx,r.rx,r.mic,r.rendered,r.signal,r.ms,r.ok);
    Serial.printf("DL PATH kind=%u end=%u input=%u after=%u late=%u max_ms=%u\n",
        r.kind,unsigned(r.reason),r.input,r.after,r.late,r.maxLate);
+   if(r.kind!=3)Serial.printf("DL HTTPS primary=%d opens=%u\n",r.primary,r.opens);
+   if(r.stage==8){
+     const auto &a=r.audio;
+     Serial.printf("DL PLAY kind=%u gap_ms=%u starves=%u padded=%u trim=%u drop=%u peak=%u\n",
+       r.kind,a.gapMs,a.starves,a.padded,a.trimmed,a.dropped,a.peak);
+     if(a.btStats)Serial.printf("DL SCO lost=%u bad=%u none=%u discard=%u\n",
+       a.btLost,a.btBad,a.btNone,a.btDiscard);
+   }
  };
- show(voiceStats);show(localStats);
+ show(voiceStats);
+ if(previousFailure.magic==statsMagic && previousFailure.stage<=8){
+   const auto &f=previousFailure;
+   Serial.printf("DL PREVFAIL stage=%u end=%u primary=%d create=%d attach=%d stop=%d\n",
+     f.stage,unsigned(f.reason),f.primary,f.create,f.attach,f.stop);
+   if(f.stage==7)Serial.printf("DL RADIO previous=1 phase=%u retry=%u\n",f.phase,f.retry);
+ }
+ if(voiceStats.magic==statsMagic && voiceStats.kind==1 && startup.net){
+   const auto &s=startup;
+   if(voiceStats.stage>=7)Serial.printf("DL RADIO previous=0 phase=%u retry=%u\n",
+       linkPhase(s.radio),s.radio.retry);
+   auto at=[&s](uint32_t t){return t?t-s.origin:0u;};
+   Serial.printf("DL STARTUP warm=%u net=%u dot=%u offer=%u create=%u rtc=%u attach=%u bt=%u hfp=%u acl=%u slc=%u vra=%u sco=%u ready=%u\n",
+      unsigned(s.origin!=0),at(s.net),at(s.dot),at(s.offer),at(s.create),at(s.rtc),at(s.attach),at(s.bt),at(s.hfp),
+      at(s.radio.acl),at(s.radio.slc),at(s.radio.vra),at(s.radio.sco),at(s.ready));
+ }
+ show(localStats);
  if(requestWait() || pendingHangup())Serial.printf("DL LIMIT wait_s=%u auto_stop=%u\n",unsigned(requestWait()),unsigned(automaticHangup()));
  Serial.printf("DL CLEANUP pending=%u\n",unsigned(pendingCall.tag==pendingTag));
 }
@@ -798,21 +895,31 @@ bool recoverVoice(bool lever){
  }
  return true;
 }
-bool dialFromMenu(bool silent){
+bool dialFromMenu(bool silent,uint32_t origin){
  if(pendingCall.tag==pendingTag)return false;
  resetStats(voiceStats,silent?2:1);
+ startup.origin=origin;
+ startup.net=millis();
  Serial.println(silent?"DL START silent":"DL START lever");
  VoicePeer c;
+ // BLE has already released the radio. Keep Wi-Fi awake for the three
+ // foreground setup requests only. Restore coexistence before starting HFP.
+ wifi_ps_type_t saved=WIFI_PS_MIN_MODEM;
+ const bool changed=!btStarted() && esp_wifi_get_ps(&saved)==ESP_OK &&
+                    saved!=WIFI_PS_NONE && esp_wifi_set_ps(WIFI_PS_NONE)==ESP_OK;
  bool secure=establish(c);
+ if(changed && esp_wifi_set_ps(saved)!=ESP_OK)secure=false;
+ if(secure)startup.attach=millis();
  bool exchange=false;
  if(!doorClosed() && secure){
     // Drain queued RTP and release the network packet buffers used during
     // the HTTPS attach before HFP allocates Bluetooth controller memory.
     mem("attached");
-    uint32_t drain=millis();
-    while(!c.failed && c.connected && millis()-drain<420 && !doorClosed()){
+    RadioDrain drain;
+    while(!c.failed && c.connected && drain.waiting() && !doorClosed()){
       esp_peer_main_loop(c.peer);delay(1);
     }
+    Serial.printf("DL WAIT drain_ms=%u\n",millis()-drain.start);
     Serial.printf("DL RTC ready=%d rx=%u bytes=%u\n",!c.failed && c.connected,c.rx,c.bytes);
     if(c.failed || !c.connected || doorClosed())secure=false;
     else if(silent){
@@ -825,7 +932,7 @@ bool dialFromMenu(bool silent){
  else if(voiceStats.reason==CallEnd::Pending)
    voiceStats.reason=(silent && secure)?CallEnd::Probe:CallEnd::Setup;
  saveElapsed();c.snapshot(voiceStats);
- if(btStarted()){hfpClose();releaseBt();}
+ if(btStarted()){hfpClose(&voiceStats.audio);releaseBt();}
  c.end();mem("hangup");
  bool ended=stopOwnCall();
  Serial.printf("DL FINISH secure=%d exchanged=%d ended=%d\n",secure,exchange,ended);

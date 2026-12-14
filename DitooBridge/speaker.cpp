@@ -1,6 +1,7 @@
 #include "paired.h"
 #include "bridge.h"
 #include <BLEDevice.h>
+#include <esp32-hal-bt.h>
 #include <time.h>
 
 namespace {
@@ -220,6 +221,26 @@ bool dotLinked() {
 void releaseDot() {
   dotTx=nullptr;
   if (client && client->isConnected()) client->disconnect();
+}
+bool releaseMenuBluetooth(){
+  if(!client)return false;
+  // pollDot(..., keep=false) already requested disconnect on a call.
+  // The USB simulation may still have the open idle link.
+  if(dotLinked())releaseDot();
+  uint32_t t=millis();
+  while(client->isConnected() || client->getGattcIf()!=ESP_GATT_IF_NONE){
+    if(millis()-t>=450)return false;
+    delay(5);
+  }
+  // The disconnect callback clears the connection flag before unregistering
+  // GATT. Let it return on the BT task before deinit destroys its client.
+  delay(25);
+  dotTx=nullptr;
+  BLEDevice::deinit(true);
+  client=nullptr;
+  if(btStarted() || !btMemReleased(BT_MODE_BLE))return false;
+  if(incoming){vQueueDelete(incoming);incoming=nullptr;}
+  return true;
 }
 bool pollDot(uint8_t network, uint16_t finished, uint8_t result, uint8_t &view, uint16_t &ticket, bool keep) {
   if (!client) return false;

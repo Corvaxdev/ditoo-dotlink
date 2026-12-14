@@ -93,6 +93,12 @@ native_command:
 
 .section .patch.hf_ready,"ax"
     jal hf_ready
+.section .patch.gain_mode,"ax"
+    jal dot_volume_mode
+.section .patch.gain_send,"ax"
+    jal dot_send_gain
+.section .patch.reconnect,"ax"
+    jal dot_link_busy
 .section .patch.mic,"ax"
     jal observe_mic
 .section .patch.sco_rx,"ax"

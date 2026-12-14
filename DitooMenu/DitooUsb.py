@@ -1,4 +1,4 @@
-"""Ditoo Pro 24020 + D2US 1.4.0 through 1.9.1, local Windows HID console. No network."""
+"""Ditoo Pro 24020 + D2US 1.4.0 through 1.9.4, local Windows HID console. No network."""
 import argparse, datetime, json, secrets, struct, sys, time, zlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
@@ -7,7 +7,7 @@ from flash_usb import APP_DESCRIPTOR, EXPECTED_SERIAL, ControlHid
 import hid
 
 MAGIC=0x53553244
-BUILDS={0x10400,0x10500,0x10600,0x10700,0x10800,0x10900,0x10901}
+BUILDS={0x10400,0x10500,0x10600,0x10700,0x10800,0x10900,0x10901,0x10902,0x10903,0x10904}
 ACTIONS={'right':0,'left':1,'enter':2,'back':3,'exit':4,'menu':5}
 VIEWS=['closed','home','speaker','battery','test-pending','test-finished','microphone','mic-pending','mic-finished','calling','call-state']
 MENUS=['closed','main','dot','sound-test','stock-submenu','mic-test','call']
@@ -81,6 +81,8 @@ class Ditoo:
         if self.build>=0x10900:
             hw['hfp_volume']=r[31]
             hw['dot_volume_keys' if self.build>=0x10901 else 'dot_volume_steps']=r[32]
+        if self.build>=0x10903:
+            hw.update(bt_access=r[33],bt_reconnect_flags=r[34],dot_deferrals=r[35])
         return dict(**hw,version='.'.join(str((self.build>>shift)&255) for shift in (16,8,0)),base=r[25],usb=f'{self.pid:04x}',tick_ms=r[5],debug_ms=r[6],
           free_heap=r[7],battery_level=r[8],battery_scale=7,usb_power=r[9],charge_input=r[10],
           battery_raw=r[11],charge_request=r[23],thermal_request=r[24],

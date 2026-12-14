@@ -98,7 +98,12 @@ static int httpOutcome(int status,bool complete,bool overflow,uint32_t retryAfte
   return status;
 }
 static esp_err_t events(esp_http_client_event_t *ev){
-  auto &out=*(Exchange*)ev->user_data;
+  // The binding outlives each individual response, including cleanup callbacks.
+  auto target=static_cast<Exchange**>(ev->user_data);
+  if(!target || !*target)return ESP_OK;
+  auto &out=**target;
+  if(ev->event_id==HTTP_EVENT_ON_CONNECTED)out.connected=true;
+  if(ev->event_id==HTTP_EVENT_DISCONNECTED)out.closed=true;
   if(ev->event_id==HTTP_EVENT_ON_DATA && ev->data_len>0){
     // A zero-size exchange needs only the HTTP status. Drain without storing.
     if(out.response.capacity==1)return ESP_OK;
@@ -136,25 +141,33 @@ int Exchange::request(const char *path,const char *body,Session *session,bool fo
   cfg.max_authorization_retries=-1;
   cfg.timeout_ms=10500;
   cfg.event_handler=events;
-  cfg.user_data=this;
+  Exchange *standalone=this;
+  cfg.user_data=session?&session->active:&standalone;
   cfg.buffer_size=2048;
   cfg.buffer_size_tx=session ? strlen(session->access.data)+1536:1024;
   cfg.user_agent="DitooBridge/0.6.3 (ESP32; personal client)";
-  auto h=esp_http_client_init(&cfg);
+  if(session && session->channel && millis()-session->idleSince>4000)session->closeChannel();
+  const bool reuse=session && session->channel;
+  auto h=reuse?session->channel:esp_http_client_init(&cfg);
   if(!h)return -3;
-  len=0;retryAfter=0;overflow=false;response.data[0]=0;
-  bool valid=true;
+  if(session){session->channel=nullptr;session->active=this;}
+  len=0;retryAfter=0;overflow=connected=closed=false;response.data[0]=0;
+  // A relative /backend-api/tbo/... path cannot select a different host.
+  bool valid=!reuse || (esp_http_client_set_url(h,path)==ESP_OK &&
+                         esp_http_client_set_method(h,cfg.method)==ESP_OK);
   auto hdr=[&](const char* name,const char* val) {
     if(valid)valid=esp_http_client_set_header(h,name,val)==ESP_OK;
   };
-  hdr("Accept","application/json");
-  hdr("Accept-Encoding","identity");
-  hdr("Connection","close");
+  if(!reuse){
+    hdr("Accept","application/json");
+    hdr("Accept-Encoding","identity");
+  }
+  hdr("Connection",session && session->keep?"keep-alive":"close");
   if(body) {
     hdr("Content-Type",form?"application/x-www-form-urlencoded":"application/json");
     if(esp_http_client_set_post_field(h,body,strlen(body))!=ESP_OK)valid=false;
   }
-  if(session){
+  if(session && !reuse){
     SecureBlock bearer(strlen(session->access.data)+8);
     if(bearer.data) {
       snprintf(bearer.data,bearer.capacity,"Bearer %s",session->access.data);
@@ -164,8 +177,18 @@ int Exchange::request(const char *path,const char *body,Session *session,bool fo
     }else valid=false;
   }
   auto rc=valid?esp_http_client_perform(h):ESP_FAIL;
-  int status=esp_http_client_get_status_code(h);
+  int status=valid?esp_http_client_get_status_code(h):0;
   bool ok=rc==ESP_OK && esp_http_client_is_complete_data_received(h);
-  esp_http_client_cleanup(h);
+  if(session){
+    session->opens+=connected;
+    session->active=nullptr;
+  }
+  // Never replay a POST. Relinquish an unusable channel before the next
+  // distinct request. The POST buffer belongs to the caller and is wiped.
+  if(session && session->keep && ok && !overflow && !closed && status>=200 && status<300 &&
+     (!body || esp_http_client_set_post_field(h,nullptr,0)==ESP_OK)){
+    session->channel=h;
+    session->idleSince=millis();
+  }else esp_http_client_cleanup(h);
   return httpOutcome(status,ok,overflow,retryAfter);
 }

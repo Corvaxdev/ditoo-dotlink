@@ -27,7 +27,7 @@ RTC-архивы проверяются по SHA-256. Они содержат н
 export TC=/opt/nds32le-elf/usr
 sh DitooMenu/diag24/repair/build.sh
 python3 -B DitooMenu/diag24/repair/package.py --export-patch --out rebuilt.d2patch
-sha256sum rebuilt.d2patch firmware/Ditoo-1.9.1.d2patch
+sha256sum rebuilt.d2patch firmware/Ditoo-1.9.4.d2patch
 ```
 
 Патч содержит секции, которые создал компоновщик, и таблицу символов. При упаковке маркер заменяется адресом конкретной платы, затем пересчитываются контрольные суммы. Заводской образ и цепочка старых версий для компиляции не требуются.

@@ -38,17 +38,24 @@ function Read-DotLinkReport {
             }
             Write-Output $source
             Write-Output $record
-        } elseif ($record -cmatch '^DL PATH kind=([123]) end=([0-9]|1[0-6]) input=(\d+) after=(\d+) late=\d+ max_ms=\d+$') {
+        } elseif ($record -cmatch '^DL (?:HTTPS primary=-?\d+ opens=\d+|PLAY kind=[123] gap_ms=\d+ starves=\d+ padded=\d+ trim=\d+ drop=\d+ peak=\d+|SCO lost=\d+ bad=\d+ none=\d+ discard=\d+|PREVFAIL stage=[0-8] end=\d+ primary=-?\d+ create=-?\d+ attach=-?\d+ stop=-?\d+)$') {
+            Write-Output $record
+        } elseif ($record -cmatch '^DL RADIO previous=[01] phase=[0-4] retry=[0-2]$') {
+            Write-Output $record
+        } elseif ($record -cmatch '^DL PATH kind=([123]) end=([0-9]|1[0-7]) input=(\d+) after=(\d+) late=\d+ max_ms=\d+$') {
             $reason = @(
                 'Нет итоговой отметки','Отбой с Ditoo','Лимит 45 секунд','Отменено',
                 'Потеря Wi-Fi','Обрыв WebRTC или неподходящий звук','Ошибка передачи',
                 'Нет связи с гарнитурой','Нет подтверждения от Ditoo','Остановился звук гарнитуры',
                 'Сбой при подключении','Технический вызов','Местный тест',
                 'Недостаточно звука для проверки','Нет синхронизации времени',
-                'Не подтверждено завершение прошлого вызова','Выбор DOT не подтверждён'
+                'Не подтверждено завершение прошлого вызова','Выбор DOT не подтверждён',
+                'Нет входящего аудио в течение двух минут'
             )[[int]$Matches[2]]
             Write-Output $record
             Write-Output ("{0}. Выше порога отправлено {1} отсчётов, на выходе после первого из них {2}." -f $reason,$Matches[3],$Matches[4])
+        } elseif ($record -cmatch '^DL STARTUP (?:warm=[01] )?net=\d+ dot=\d+ offer=\d+ create=\d+ rtc=\d+ attach=\d+ bt=\d+ hfp=\d+ acl=\d+ slc=\d+ vra=\d+ sco=\d+ ready=\d+$') {
+            Write-Output $record
         } elseif ($record -cmatch '^DL CLEANUP pending=([01])$') {
             Write-Output $record
             if ($Matches[1] -eq '1') { Write-Output 'Остался незакрытый вызов. Перед новым вызовом ESP32 проверит его завершение.' }

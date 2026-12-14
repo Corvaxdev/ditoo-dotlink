@@ -5,6 +5,10 @@ void gatewayBegin();
 void gatewayStep();
 bool speakerBegin();
 bool audioBegin();
+// One-way transition from the idle menu to a work session. A reboot
+// restores BLE after the session finishes.
+bool releaseMenuAudio();
+bool releaseMenuBluetooth();
 bool audioBusy();
 void audioStep();
 void audioCheck(bool withMedia = false);

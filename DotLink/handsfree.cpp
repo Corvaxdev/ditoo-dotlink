@@ -15,10 +15,18 @@ namespace {
 auto &peer = pairedAddress;
 std::atomic<bool> enabled{false},wanted{false},stopRequest{false},hadLink{false},hadStream{false};
 std::atomic<int> slc{0},audio{0};
-std::atomic<uint32_t> rate{8000},linkedAt{0},goodFrames{0};
+std::atomic<uint32_t> rate{8000},linkedAt{0};
+std::atomic<bool> gotPackets{false};
+uint32_t btLost=0,btBad=0,btNone=0,btDiscard=0;
+std::atomic<uint32_t> aclAt{0};
+std::atomic<bool> nameReady{false};
 uint16_t activeHandle=0;
 enum class Stage {Idle,Linking,Starting,Running,Closing};
 std::atomic<Stage> stage{Stage::Idle};
+// A failed local connection before SCO is different from a hangup. Only
+// the former gets a single recovery within the same lever transaction.
+std::atomic<bool> setupDrop{false};
+uint32_t resumeAt=0,linkStart=0;
 esp_timer_handle_t clockTick=nullptr;
 uint32_t opened=0,deadline=0,progressAt=0,lastInput=0,lastOutput=0;
 void sampleTick(void*){if(enabled)esp_hf_ag_outgoing_data_ready();}
@@ -80,10 +88,16 @@ template<size_t N> struct Samples {
 // Only the byte arrays go into the spare 8-bit RTC SLOW region. Keep
 // cross-core atomics in DRAM, with no DMA touching the RTC arrays.
 // Initialized on boot (not RTC_NOINIT) and wiped when the stream closes.
-alignas(4) static RTC_SLOW_ATTR uint8_t sampleBytes[640+960]={};
+// 8 samples/ms. Start accumulating the reply during the two local notes.
+// The reserve absorbs late bursts, without lengthening those notes or the
+// microphone path. A long stall must not create an unbounded delayed echo.
+constexpr unsigned noteEnd=3300,playReserve=960,playLimit=1440,playTarget=1120;
+alignas(4) static RTC_SLOW_ATTR uint8_t sampleBytes[640+1920]={};
 Samples<640> up(sampleBytes);
-Samples<960> down(sampleBytes+640);
+Samples<1920> down(sampleBytes+640);
 bool playPrimed=false,sendPrimed=false;
+uint32_t lastRx=0,gapMs=0,starves=0,padded=0;
+int lastPcm=0;
 std::atomic<uint32_t> captured{0},played{0},micActivity{0},fromDot{0};
 std::atomic<uint32_t> rendered{0},audible{0};
 static const int8_t sine64[64]={
@@ -92,9 +106,13 @@ static const int8_t sine64[64]={
 };
 void gapCallback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
   switch(event) {
+    case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
+      if(requested() && p->acl_conn_cmpl_stat.stat==ESP_BT_STATUS_SUCCESS &&
+         isDitoo(p->acl_conn_cmpl_stat.bda))aclAt=millis();
+      break;
     case ESP_BT_GAP_READ_REMOTE_NAME_EVT:
-      if (p->read_rmt_name.stat==ESP_BT_STATUS_SUCCESS && isDitoo(p->read_rmt_name.bda))
-        Serial.printf("HFP device=%.28s\n",(char*)p->read_rmt_name.rmt_name);
+      if(requested() && p->read_rmt_name.stat==ESP_BT_STATUS_SUCCESS &&
+         isDitoo(p->read_rmt_name.bda))nameReady=true;
       break;
     case ESP_BT_GAP_CFM_REQ_EVT:
       esp_bt_gap_ssp_confirm_reply(p->cfm_req.bda, requested() && isDitoo(p->cfm_req.bda));
@@ -180,7 +198,7 @@ uint32_t IRAM_ATTR outgoing(uint8_t* buf,uint32_t bytes){
  if(!enabled.load() || !authorized.load())return bytes;
  unsigned n=played.load(),used=0,signal=0;
  unsigned i=0;
- for(;i+1<bytes && n<3300;i+=2,++n){
+ for(;i+1<bytes && n<noteEnd;i+=2,++n){
    int pos=int(n)-(n<1700?400:1900);
    if(pos>=0 && pos<990){
      int edge=min(min(pos,990-pos),160);
@@ -191,11 +209,26 @@ uint32_t IRAM_ATTR outgoing(uint8_t* buf,uint32_t bytes){
  while(i+1<bytes) {
    uint8_t chunk[120];
    unsigned want=min(120u,unsigned((bytes-i)/2));
-   unsigned got=down.take(chunk,want,640,320,playPrimed,240);
+   const bool running=playPrimed;
+   unsigned got=down.take(chunk,want,playLimit,playTarget,playPrimed,playReserve);
    for(unsigned j=0;j<got;j++){
      int16_t v=speakerSample(chunk[j]);
+     // Ramp only the first millisecond after a real interruption.
+     if(!running && starves && j<8)v=(v*int(j+1))/8;
      if(abs(v)>125)++signal;
      buf[i+2*j]=uint8_t(v);buf[i+2*j+1]=uint8_t(uint16_t(v)>>8);
+     if(j+1==got)lastPcm=v;
+   }
+   if(got<want){
+     if(running || got){
+       ++starves;
+       for(unsigned k=0;k<8 && got+k<want;k++){
+         int v=lastPcm*(7-int(k))/8;
+         buf[i+2*(got+k)]=uint8_t(v);buf[i+2*(got+k)+1]=uint8_t(uint16_t(v)>>8);
+       }
+       lastPcm=0;
+     }
+     if(starves)padded+=want-got;
    }
    i+=2*want;n+=want;used+=got;
  }
@@ -205,6 +238,13 @@ uint32_t IRAM_ATTR outgoing(uint8_t* buf,uint32_t bytes){
 }
 std::atomic<bool> hfpReady{false};
 bool hfpRequested=false;
+void localDisconnect(){
+  enabled=false;
+  const Stage phase=stage.load();
+  if(requested() && !hadStream && !authorized && !leverStop &&
+     (phase==Stage::Linking || phase==Stage::Starting))setupDrop=true;
+  else stopRequest=true;
+}
 void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
   switch(event) {
     case ESP_HF_PROF_STATE_EVT:
@@ -217,14 +257,16 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
           esp_hf_ag_slc_disconnect(c.remote_bda);
         if (!isDitoo(c.remote_bda)) break;
       }
-      slc=c.state;
       if (c.state==ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
         hadLink=true;
+        nameReady=false;
         linkedAt=millis();
         esp_bt_gap_read_remote_name(peer);
       }
+      // Publish the SLC state only after its timestamp and readiness reset.
+      slc=c.state;
       Serial.printf("HFP link=%d feat=%lx\n",c.state,(unsigned long)c.peer_feat);
-      if (c.state==ESP_HF_CONNECTION_STATE_DISCONNECTED) { enabled=false; stopRequest=true; }
+      if (c.state==ESP_HF_CONNECTION_STATE_DISCONNECTED)localDisconnect();
       break;
     }
     case ESP_HF_AUDIO_STATE_EVT: {
@@ -244,22 +286,20 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
             esp_timer_start_periodic(clockTick,7500)!=ESP_OK) stopRequest=true;
         else enabled=true;
       }
-      if (a.state==ESP_HF_AUDIO_STATE_DISCONNECTED) { enabled=false; stopRequest=true; }
       audio=a.state;
+      if (a.state==ESP_HF_AUDIO_STATE_DISCONNECTED)localDisconnect();
       break;
     }
-    case ESP_HF_VOLUME_CONTROL_EVT:
-      if (isDitoo(p->volume_control.remote_addr))
-        Serial.printf("HFP gain type=%d value=%d\n",int(p->volume_control.type),p->volume_control.volume);
-      break;
     case ESP_HF_PKT_STAT_NUMS_GET_EVT:
-      if(stage==Stage::Running) goodFrames=p->pkt_nums.rx_correct;
+      if(stage==Stage::Running){
+        btLost=p->pkt_nums.rx_lost;btBad=p->pkt_nums.rx_err;
+        btNone=p->pkt_nums.rx_none;btDiscard=p->pkt_nums.tx_discarded;
+        gotPackets.store(true,std::memory_order_release);
+      }
       Serial.printf("HFP packets rx=%u correct=%u bad=%u none=%u lost=%u tx=%u discarded=%u\n",
         unsigned(p->pkt_nums.rx_total),unsigned(p->pkt_nums.rx_correct),unsigned(p->pkt_nums.rx_err),
         unsigned(p->pkt_nums.rx_none),unsigned(p->pkt_nums.rx_lost),
         unsigned(p->pkt_nums.tx_total),unsigned(p->pkt_nums.tx_discarded)); break;
-    case ESP_HF_BCS_RESPONSE_EVT: Serial.printf("HFP selected=%d\n",p->bcs_rep.mode); break;
-    case ESP_HF_WBS_RESPONSE_EVT: Serial.printf("HFP offer=%d\n",p->wbs_rep.codec); break;
     case ESP_HF_CIND_RESPONSE_EVT:
       esp_hf_ag_cind_response(p->cind_rep.remote_addr, ESP_HF_CALL_STATUS_NO_CALLS,
         ESP_HF_CALL_SETUP_STATUS_IDLE,ESP_HF_NETWORK_STATE_AVAILABLE,4,
@@ -305,18 +345,57 @@ bool hfpInit() {
 }
 bool hfpOpen(){
  if(!hfpReady)return false;
- wanted=true;stage=Stage::Linking;deadline=millis()+14500;
+ // Bound an unanswered controller page to 3.2 s. The profile may page
+ // more than once. Leave the outer SLC deadline and voice timeout intact.
+ if(esp_bt_gap_set_page_timeout(0x1400)!=ESP_OK)Serial.println("DL RADIO default_page");
+ linkStart=millis();deadline=linkStart+14500;
+ wanted=true;stage=Stage::Linking;
  return esp_hf_ag_slc_connect(peer)==ESP_OK;
 }
 void hfpMute(){enabled=false;}
-CallEnd hfpPump() {
+CallEnd hfpPump(HfpTimes &times) {
  auto now=millis();
+ if(stage==Stage::Linking && !times.acl)times.acl=aclAt.load();
  if(stopRequest)return leverStop?CallEnd::Lever:CallEnd::Headset;
  if(stage!=Stage::Running && int32_t(now-deadline)>=0)return CallEnd::Headset;
- if(stage==Stage::Linking && slc==ESP_HF_CONNECTION_STATE_SLC_CONNECTED && now-linkedAt.load()>850){
+ if(setupDrop.load(std::memory_order_relaxed) && setupDrop.exchange(false)){
+   if(hadStream || authorized || leverStop || times.retry ||
+      (stage!=Stage::Linking && stage!=Stage::Starting))return CallEnd::Headset;
+   if(!resumeAt)resumeAt=(now+350)|1u; // coalesce audio and control disconnects
+ }
+ if(resumeAt){
+   if(stopRequest || !wanted || leverStop || hadStream || enabled || authorized)return CallEnd::Headset;
+   if(int32_t(now-resumeAt)<0 || audio!=0)return CallEnd::Pending;
+   if(slc==ESP_HF_CONNECTION_STATE_DISCONNECTED){
+     // Never issue another connect while a previous link is still in flight.
+     if(now-linkStart>=14500)return CallEnd::Headset;
+     resumeAt=0;times.retry=1;stage=Stage::Linking;deadline=linkStart+14500;
+     nameReady=false;aclAt=0;times.acl=times.slc=times.vra=0;
+     Serial.println("DL RADIO retry=slc");
+     esp_bt_gap_set_page_timeout(0x2000); // Full 5.12 s for the final page.
+     if(stopRequest || esp_hf_ag_slc_connect(peer)!=ESP_OK)return CallEnd::Headset;
+     return CallEnd::Pending;
+   }
+   if(slc!=ESP_HF_CONNECTION_STATE_SLC_CONNECTED)return CallEnd::Pending;
+   resumeAt=0;times.retry=2;
+   if(stage==Stage::Starting){
+     Serial.println("DL RADIO retry=voice");
+     times.vra=now;
+     if(stopRequest || esp_hf_ag_vra_control(peer,ESP_HF_VR_STATE_ENABLED)!=ESP_OK)return CallEnd::Headset;
+     return CallEnd::Pending;
+   }
+ }
+ if(stage==Stage::Linking && slc==ESP_HF_CONNECTION_STATE_SLC_CONNECTED){
+    // The existing name query is only a readiness hint. The paired address,
+    // SLC and subsequent in-band lever confirmation remain mandatory.
+    times.slc=linkedAt.load();
+    // The callback can publish its timestamp just after we sampled now.
+    if(int32_t(now-times.slc)<(nameReady.load()?90:851))return CallEnd::Pending;
+    times.vra=now;
     stage=Stage::Starting;deadline=now+6500;
     if(esp_hf_ag_vra_control(peer,ESP_HF_VR_STATE_ENABLED)!=ESP_OK)return CallEnd::Headset;
  }else if(stage==Stage::Starting && enabled){
+    times.sco=now;
     stage=Stage::Running;opened=now;Serial.println("DL ARM wait_sco");
  }else if(stage==Stage::Running && !authorized && now-opened>3400){
     Serial.println("DL FAIL no_voice_consent");return CallEnd::NoConsent;
@@ -338,13 +417,18 @@ uint32_t hfpRendered(){return rendered.load();}
 uint32_t hfpSignal(){return audible.load();}
 void hfpRx(const uint8_t *data,size_t n){
  if(!hfpTalking())return;
- if(played>=2920)down.putBurst(data,n);
+ if(played>=noteEnd-playReserve){
+   const uint32_t now=millis();
+   if(lastRx)gapMs=max(gapMs,now-lastRx);
+   lastRx=now;
+   down.putBurst(data,n);
+ }
  fromDot+=n;
 }
 int hfpTx(uint8_t *data,size_t n){
  return up.take(data,n,480,240,sendPrimed,200);
 }
-void hfpClose(){
+void hfpClose(Playout *report){
  enabled=false;wanted=false;
  if(clockTick && esp_timer_is_active(clockTick))esp_timer_stop(clockTick);
  if(stage==Stage::Running && audio!=0){esp_hf_ag_pkt_stat_nums_get(activeHandle);delay(50);}
@@ -356,6 +440,14 @@ void hfpClose(){
  for(int i=0;slc!=0&&i<100;++i)delay(15);
  if(hfpReady && esp_hf_ag_deinit()==ESP_OK)for(int i=0;hfpReady&&i<60;++i)delay(15);
  if(clockTick){esp_timer_delete(clockTick);clockTick=nullptr;}
+ if(report){
+   *report={gapMs,starves,padded,down.trimmed,down.dropped,down.peak};
+   if(gotPackets.load(std::memory_order_acquire)){
+     report->btStats=1;report->btLost=btLost;report->btBad=btBad;
+     report->btNone=btNone;report->btDiscard=btDiscard;
+   }
+ }
+ lastPcm=0;
  Serial.printf("DL AUDIO up_peak=%u drop=%u under=%u trim=%u down_peak=%u drop=%u under=%u trim=%u\n",
        up.peak,up.dropped,up.under,up.trimmed,down.peak,down.dropped,down.under,down.trimmed);
  up.clear();down.clear();
@@ -409,7 +501,8 @@ bool benchScoStep(){
      sim.active++;if(!sim.firstReply)sim.firstReply=us;
    }
  }
- if(enabled && us<45100000 && hfpPump()==CallEnd::Pending)return true;
+ HfpTimes unused{};
+ if(enabled && us<45100000 && hfpPump(unused)==CallEnd::Pending)return true;
  sim.stopped=us;
  uint32_t delayUs=sim.firstReply>=2100000?sim.firstReply-2100000:0;
  uint32_t endUs=sim.stopAt?sim.stopped-sim.stopAt:0;

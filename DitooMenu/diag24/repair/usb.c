@@ -36,11 +36,27 @@ u32 hf_ready(void) {
     return BYTE(-0x5228) || (WORD(23212)==6 && WORD(-0x525c)==5 &&
         BYTE(-0x5262)==1 && bridge_peer());
 }
+/* 24020 frees the HFP context at 0x14bbe, then restores music at 0x14bf4
+ * while the main mode still says HFP. Only the volume setter's choice of
+ * slot changes. The stock mixer, limits, save queue and mode stay intact. */
+u32 dot_volume_mode(void) {
+    u32 mode=WORD(23212);
+    if(mode==7 && !WORD(35296) && bridge_peer()) return 6;
+    return mode;
+}
+/* Keep the stock HFP gain cache. Only skip the final notification to
+ * this gateway, which has no remote speaker volume control. */
+extern void stock_send_gain(u32 value);
+void dot_send_gain(u32 value) {
+    if(!bridge_peer()) stock_send_gain(value);
+}
 typedef struct {
     u32 in[64], out[64], tx[64], context[0x178/4];
     volatile u32 pending, pass;
     u32 since, ttl, commands, rejected;
-    u32 peer, heart, beats, lastView;
+    u32 peer;
+    volatile u32 heart;
+    u32 beats, lastView;
     u32 waiting, routing, issued, response, size;
     u8 reply[192];
     u32 trace[16][3], head;
@@ -53,11 +69,28 @@ typedef struct {
     u32 flowTick;
     u32 volumeTick; /* menu task only, limits repeats when holding an arrow */
     volatile u32 volumeKeys;
+    volatile u32 reconnectDeferrals;
 } Service;
 _Static_assert(sizeof(Service)<=0x1000,"USB service RAM");
 static Service *service(void) {
     u32 base=WORD(33660);
     return base ? (Service *)(base+0x320) : (Service *)0;
+}
+/* Only the outgoing auto-reconnect decision at 0x7e016 calls this wrapper.
+ * The existing busy branch schedules the vendor's 2 s timer. No changes
+ * to connections, pairing, scan modes, addresses or the radio scheduler. */
+extern u32 stock_link_busy(const u8 *address);
+u32 dot_link_busy(const u8 *address) {
+    u32 busy=stock_link_busy(address);
+    if(busy || WORD(23212)!=6 || !WORD(33892))return busy;
+    Service *s=service();
+    if(!s || s->sent)return 0;
+    const volatile u32 *m=(const volatile u32 *)((const u8 *)s-16);
+    u32 v=m[0],tag=v&0xffff0000U;
+    if(!tag || (v&255)-9U>1U || (s->consent&0xffff000cU)!=(tag|12U) ||
+       native_ticks()-s->heart>=25000U)return 0;
+    s->reconnectDeferrals++;
+    return 1;
 }
 extern u32 stock_menu_button(u32 key,u32 kind);
 extern void stock_post_button(const u32 *event);
@@ -277,6 +310,7 @@ static u32 run(Service *s,u32 now) {
         r[29]=native_sys_hz();
         r[30]=0x2004c000U-(GP+0x9300U);
         r[31]=BYTE(23128); r[32]=s->volumeKeys;
+        r[33]=WORD(-0x51e0); r[34]=BYTE(-0x5234); r[35]=s->reconnectDeferrals;
         return 0;
     }
     if(op==8 && arg<=2) {

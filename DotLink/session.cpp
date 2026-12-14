@@ -245,6 +245,8 @@ bool primary(Session &s){
     if(usbCancelled())return false;
     http=result.request("/backend-api/tbo/primary",nullptr,&s);
   }
+  s.primaryHttp=http;
+  if(ESP.getFreeHeap()<36000)s.closeChannel();
   Serial.printf("DL PRIMARY http=%d\n",http);
   if(http==401||http==403)deferRequests(60);
   if(http!=200)return false;

@@ -1,0 +1,15 @@
+* text=auto
+*.md text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.S text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.ino text eol=lf
+*.c text eol=lf
+*.ps1 text eol=lf
+*.bin binary
+*.zip binary
+*.gz binary
+*.d2patch binary
+SHA256SUMS text eol=lf

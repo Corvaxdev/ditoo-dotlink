@@ -1,6 +1,6 @@
 # DotLink · Ditoo Pro + ESP32
 
-[Русский](README.md) · [Architecture in Russian](docs/architecture.md) · [Controls and tests in Russian](docs/guide.md)
+[Русский](README.md) · [Firmware](firmware/README.md) · [Build guide](docs/build.md) · [Architecture](docs/architecture.md) · [Controls and tests](docs/guide.md)
 
 **A voice call to a personal Dot from a Ditoo Pro speaker.** A custom DOT entry sits alongside the speaker’s built-in menu items. The lever starts and ends a call. The up and down keys adjust playback volume.
 
@@ -11,6 +11,12 @@ flowchart LR
     A["Ditoo Pro<br/>Controls and audio"] <-->|"Bluetooth"| B["ESP32-WROOM-32<br/>DotLink"]
     B <-->|"Wi-Fi · WebRTC"| C["Personal Dot<br/>Cloud service"]
 ```
+
+## Source and firmware
+
+The [source archive](https://github.com/Corvaxdev/ditoo-dotlink/archive/refs/heads/main.zip) includes the build scripts, the [ESP32 images](firmware/esp32) and the [Ditoo overlay](firmware/Ditoo-1.9.1.d2patch). Read the [installation notes](firmware/README.md) before writing either device.
+
+Start with [DitooBridge](DitooBridge) on a fresh board to bind the speaker over USB and configure Wi-Fi. Then install [DotLink](DotLink) as an application update. Use the [speaker packager](DitooMenu/diag24/repair/package.py) with your own matching Divoom 24020 test image and the Bluetooth address of your ESP32. Never flash the patch file itself.
 
 ## How it works
 
@@ -33,4 +39,6 @@ A live two-way call ended successfully from the speaker on Ditoo Pro Hardware24 
 
 DotLink 38 has no fixed call duration. Silent audio packets keep the call active. If no incoming audio packets arrive for 120 seconds, the board ends the call. Network loss or a remote disconnect can end it earlier.
 
-This independent experiment relies on an unofficial service interface that may change. It is not affiliated with Divoom or OpenAI. This repository contains documentation only.
+The public build adds a first-boot speaker binding step. Its images were built and checked offline. Live calls were tested on the original fixed-pair build.
+
+This independent experiment relies on an unofficial service interface that may change. It is not affiliated with Divoom or OpenAI. Original code and documentation are available under the [MIT license](LICENSE). See [third-party notices](THIRD_PARTY.md) for the applicable component terms. Stock Divoom firmware and account data are excluded.

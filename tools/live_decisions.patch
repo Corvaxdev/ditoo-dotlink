@@ -1,0 +1,44 @@
+--- a/include/live_esp32.h
++++ b/include/live_esp32.h
+@@ -70,2 +70,8 @@
+   unsigned idle_timeout_s;
++  /* DitooLive: read-only observers. Borrowed buffers expire on return. */
++  bool (*route_offer)(const char *body, size_t capacity);
++  void (*route_event)(const char *type, const char *json, size_t length);
++  /* Optional handset gate. Leave startup and one-shot delivery to the SDK. */
++  bool (*greeting_ready)(void);
++  void (*greeting_sent)(bool ok);
+ } live_esp32_config_t;
+--- a/live_esp32.cpp
++++ b/live_esp32.cpp
+@@ -366,2 +366,4 @@
+ void event(void *, const char *type, const char *json, size_t length) {
++  if (config.route_event && !stop && !failed)
++    config.route_event(type, json, length);
+   if (!strcmp(type, "session.started")) {
+@@ -820,2 +822,6 @@
+   }
++  if (config.route_offer && !config.route_offer(body.data(), body.size())) {
++    error("Unexpected Live session configuration");
++    return false;
++  }
+   esp_http_client_config_t http{};
+@@ -1175,6 +1181,10 @@
+       const auto greeting_result =
+           greeting.poll(state, stop.load() || closing || failed.load() ||
+-                                   live_session_in_standby(session),
++                                   live_session_in_standby(session) ||
++                                   (!greeting.attempted && config.greeting_ready &&
++                                    !config.greeting_ready()),
+                         config.greeting, [](const char *text) {
+-                          return live_session_commentary(session, text);
++                          const auto sent = live_session_commentary(session, text);
++                          if (config.greeting_sent) config.greeting_sent(sent == LIVE_OK);
++                          return sent;
+                         });
+@@ -1245,2 +1255,5 @@
+ cleanup:
++  portENTER_CRITICAL(&status_lock);
++  live_captions::clear(transcripts);
++  portEXIT_CRITICAL(&status_lock);
+   if (photo_batch)

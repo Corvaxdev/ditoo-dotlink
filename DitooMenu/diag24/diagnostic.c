@@ -24,7 +24,17 @@ static u32 get_gp(void) { u32 gp; __asm__ volatile("move %0, $gp":"=r"(gp)); ret
 /* D2BR is separate from the unchanged, read-only D24R service.
  * Its only input is transient link status and a test or call acknowledgment. */
 extern void dot_exchange(u32 context, const u8 *data);
+#if DIAG_BUILD_VALUE >= 0x10c00U
+extern void wake_exchange(u32 context,const u8 *data);
+#endif
 void diagnostic(u32 context, const u8 *data, u32 length) {
+#if DIAG_BUILD_VALUE >= 0x10c00U
+    if(length==10 && data[0]==0x37 && data[1]=='D' && data[2]=='2' &&
+       data[3]=='W' && data[4]=='K' && data[5]==1 && data[6]<=1){
+        if(get_gp()==GP_EXPECTED)wake_exchange(context,data);
+        return;
+    }
+#endif
     if (length==10 && data[0]==0x37 && data[1]=='D' && data[2]=='2' &&
         data[3]=='B' && data[4]=='R' && data[5]==1 && data[6]<=3 && data[7]<=3) {
         if (get_gp()==GP_EXPECTED) dot_exchange(context, data);

@@ -5,6 +5,12 @@ void gatewayBegin();
 void gatewayStep();
 bool speakerBegin();
 bool audioBegin();
+// Optional Classic menu. No SCO or microphone in standby.
+bool menuHeadsetReady();
+void maintainMenuHeadset();
+bool parkMenuHeadset();
+bool menuAudioActive();
+void copySpeakerAddress(uint8_t out[6]);
 // One-way transition from the idle menu to a work session. A reboot
 // restores BLE after the session finishes.
 bool releaseMenuAudio();

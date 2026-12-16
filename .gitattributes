@@ -13,3 +13,7 @@
 *.gz binary
 *.d2patch binary
 SHA256SUMS text eol=lf
+*.patch text eol=lf
+*.csv text eol=lf
+*.ld text eol=lf
+*.txt text eol=lf

@@ -1,6 +1,9 @@
-#include "paired.h"
 // Local, time-limited HFP audio test. The PC never receives PCM samples.
 #include "bridge.h"
+#include "paired.h"
+#ifdef DITOO_PAIR
+#include "PairVoice.h"
+#endif
 #include <esp32-hal-alloc-bt-classic-mem.h>
 #include <esp_gap_bt_api.h>
 #include <esp_hf_ag_api.h>
@@ -73,11 +76,14 @@ void sampleTick(void*) {
   if(enabled.load()) esp_hf_ag_outgoing_data_ready();
 }
 bool latched = false;
+std::atomic<bool> standby{false},paging{false};
+unsigned retries=0;
+uint32_t retryAt=0;
 
 bool isDitoo(const uint8_t *addr) { return !memcmp(addr,peer,sizeof(peer)); }
 bool requested() {
   Stage s = stage.load();
-  return musicLink || s == Stage::Linking || s == Stage::Starting || s == Stage::Running;
+  return standby || musicLink || s == Stage::Linking || s == Stage::Starting || s == Stage::Running;
 }
 
 void gapCallback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
@@ -101,6 +107,9 @@ void gapCallback(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *p) {
 // Audio runs in the Bluetooth task. Do not retain, print or forward a recording.
 void incoming(const uint8_t *pcm, uint32_t bytes) {
   if (!enabled.load()) return;
+#ifdef DITOO_PAIR
+  if(pairvoice::selected){pairvoice::input(pcm,bytes);return;}
+#endif
   uint32_t loud=0, mx=peak.load(), tail=postTonePeak.load(), n=rxSamples.load();
   const uint32_t sr=rate.load(), afterTone=sr*21/10;
   uint32_t count=0;
@@ -124,6 +133,9 @@ void incoming(const uint8_t *pcm, uint32_t bytes) {
 
 uint32_t outgoing(uint8_t *buf, uint32_t bytes) {
   const bool play = enabled.load();
+#ifdef DITOO_PAIR
+  if(play && pairvoice::selected)return pairvoice::output(buf,bytes);
+#endif
   const uint32_t sr = rate.load();
   uint32_t n=txSamples.load();
   memset(buf, 0, bytes);
@@ -158,11 +170,12 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
           esp_hf_ag_slc_disconnect(c.remote_bda);
         if (!isDitoo(c.remote_bda)) break;
       }
-      slc=c.state;
       if (c.state==ESP_HF_CONNECTION_STATE_SLC_CONNECTED) {
         hadLink=true;
         linkedAt=millis();
       }
+      slc=c.state;
+      if(c.state==ESP_HF_CONNECTION_STATE_SLC_CONNECTED || c.state==ESP_HF_CONNECTION_STATE_DISCONNECTED)paging=false;
       Serial.printf("HFP link=%d feat=%lx\n",c.state,(unsigned long)c.peer_feat);
       if (c.state==ESP_HF_CONNECTION_STATE_DISCONNECTED) { enabled=false; stopRequest=true; }
       break;
@@ -180,6 +193,9 @@ void hfpCallback(esp_hf_cb_event_t event, esp_hf_cb_param_t *p) {
       if (open) {
         rate = a.state==ESP_HF_AUDIO_STATE_CONNECTED_MSBC ? 16000 : 8000;
         activeHandle = a.sync_conn_handle;
+#ifdef DITOO_PAIR
+        if(pairvoice::selected && rate!=8000){audio=a.state;stopRequest=true;break;}
+#endif
         if (esp_hf_ag_register_data_callback(incoming,outgoing)!=ESP_OK ||
             esp_timer_start_periodic(clockTick,7500)!=ESP_OK) stopRequest=true;
         else enabled=true;
@@ -320,6 +336,50 @@ bool audioBegin() {
   return ready;
 }
 bool audioBusy() { return musicLink || stage!=Stage::Idle; }
+void copySpeakerAddress(uint8_t out[6]){memcpy(out,peer,6);}
+bool menuHeadsetReady(){
+ return standby && hfpReady && slc==ESP_HF_CONNECTION_STATE_SLC_CONNECTED && !audio && !enabled;
+}
+bool menuAudioActive(){return audio!=0 || enabled;}
+static bool ensureProfile(){
+ if(!hfpRequested)
+   hfpRequested=esp_hf_ag_register_callback(hfpCallback)==ESP_OK && esp_hf_ag_init()==ESP_OK;
+ return hfpRequested;
+}
+void maintainMenuHeadset(){
+ if(!ready || audioBusy() || menuAudioActive())return;
+ standby=true;
+ if(menuHeadsetReady()){retries=0;retryAt=0;return;}
+ if(paging || slc!=ESP_HF_CONNECTION_STATE_DISCONNECTED)return;
+ uint32_t now=millis();
+ if(retryAt && int32_t(now-retryAt)<0)return;
+ if(!ensureProfile()){retryAt=now+10000;return;}
+ if(!hfpReady)return;
+ // SPP already owns the physical link. Page only this speaker and never
+ // submit a second request while the first one is in progress.
+ retryAt=now+(retries==0?2500:retries==1?6000:30000);
+ if(retries<2)++retries;
+ paging=true;
+ if(esp_hf_ag_slc_connect(peer)!=ESP_OK)paging=false;
+}
+bool parkMenuHeadset(){
+ standby=false;
+ if(audioBusy() || menuAudioActive())return false;
+ uint32_t start=millis();
+ while(paging && millis()-start<800)delay(10);
+ if(paging)return false;
+ if(slc && esp_hf_ag_slc_disconnect(peer)!=ESP_OK)return false;
+ while(slc && millis()-start<1500)delay(10);
+ if(slc || audio || enabled)return false;
+ if(hfpRequested){
+   if(!hfpReady || esp_hf_ag_deinit()!=ESP_OK)return false;
+   for(unsigned i=0;i<60 && hfpReady;i++)delay(10);
+   if(hfpReady)return false;
+   hfpRequested=false;
+ }
+ retryAt=0;retries=0;
+ return true;
+}
 bool releaseMenuAudio(){
   if(audioBusy() || slc || audio || enabled || hfpRequested || hfpReady ||
      musicReady || musicState || tgtInit || tgtLink)return false;
@@ -369,9 +429,7 @@ void audioCheck(bool withMedia) {
   if (!ready) { Serial.println("ERROR HFP NOT READY"); return; }
   tones={};
   // Activated by the short MIC test or an explicit local USB diagnostic.
-  if (!hfpRequested) {
-    hfpRequested=esp_hf_ag_register_callback(hfpCallback)==ESP_OK && esp_hf_ag_init()==ESP_OK;
-  }
+  ensureProfile();
   for(unsigned i=0;hfpRequested && !hfpReady && i<100;i++) delay(20);
   if (!hfpReady) { Serial.println("ERROR HFP INIT"); return; }
   stopRequest=false;
@@ -380,6 +438,7 @@ void audioCheck(bool withMedia) {
   stage=Stage::Linking;
   deadline=millis()+16000;
   Serial.printf("HFP opening heap=%lu\n",(unsigned long)ESP.getFreeHeap());
+  if(standby && (slc!=ESP_HF_CONNECTION_STATE_DISCONNECTED || paging))return;
   if (esp_hf_ag_slc_connect(peer)!=ESP_OK) stopRequest=true;
 }
 void audioStop() { cancelled=true; enabled=false; stopRequest=true; }
@@ -418,6 +477,12 @@ void audioStep() {
     return;
   }
   if (stage==Stage::Draining) {
+#ifdef DITOO_PAIR
+    // Keep the idle service connection when only the SCO stream ended.
+    if(standby && !musicLink && !audio && now-drainFrom>=200){
+      stage=Stage::Idle;return;
+    }
+#endif
     if ((!audio && now-drainFrom>=200) || int32_t(now-deadline)>=0) {
       stage=Stage::Closing;
       if (slc!=0) esp_hf_ag_slc_disconnect(peer);
@@ -459,7 +524,22 @@ void audioStep() {
   } else if (stage==Stage::Starting && enabled) {
     stage=Stage::Running;
     deadline=now+listenMs;
+#ifdef DITOO_PAIR
+    // SCO now overlaps negotiation. Wroom.cpp bounds setup and the demo
+    // separately (16.5 s + 12 s). This is only the outer hardware guard.
+#ifdef DITOO_LIVE
+    // The pair task checks call state and both audio clocks continuously.
+    // Renew only while the same call is still requested.
+    if(pairvoice::selected)deadline=now+40000;
+#else
+    if(pairvoice::selected)deadline=now+30000;
+#endif
+#endif
 
+#if defined(DITOO_LIVE) && defined(DITOO_PAIR)
+  } else if(stage==Stage::Running && pairvoice::selected && pairvoice::requested){
+    deadline=now+2000;
+#endif
   } else if (stage==Stage::Running && !gotStats && int32_t(deadline-now)<600) {
     gotStats=true;
     esp_hf_ag_pkt_stat_nums_get(activeHandle);

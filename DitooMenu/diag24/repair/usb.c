@@ -72,9 +72,20 @@ typedef struct {
     volatile u32 reconnectDeferrals;
 } Service;
 _Static_assert(sizeof(Service)<=0x1000,"USB service RAM");
+extern void wake_block(void *,const short *,u32);
+extern void wake_tick(void *,u32,u32);
+extern u32 wake_cmd(void *,u32,u32,u32 *);
+static void *wake_area(Service *s){return (u8 *)s+0x1000;}
 static Service *service(void) {
     u32 base=WORD(33660);
     return base ? (Service *)(base+0x320) : (Service *)0;
+}
+extern void wake_pull(void *,u32,const u8 *,u32);
+void wake_exchange(u32 context,const u8 *data){
+    Service *s=service();
+    const volatile u8 *ctx=(const volatile u8 *)WORD(34060);
+    if(!s || !ctx || ctx[2]!=1 || s->routing || !bridge_peer())return;
+    wake_pull(wake_area(s),context,data,native_ticks());
 }
 /* Only the outgoing auto-reconnect decision at 0x7e016 calls this wrapper.
  * The existing busy branch schedules the vendor's 2 s timer. No changes
@@ -134,6 +145,7 @@ static u32 peak16(const void *src,u32 n,u32 top) {
 }
 u32 observe_mic(const short *p,u32 n) {
     Service *s=service();
+    if(s)wake_block(wake_area(s),p,n);
     if(s && s->meter) {
         s->hf[0]++;
         s->hf[1]=n;
@@ -241,7 +253,7 @@ u32 debug_reply(u32 context,u32 outer,u32 op,const u8 *p,u32 n,u32 a,u32 b,u32 a
     Service *s=service();
     if(s) {
         u32 code=outer==255 ? op : outer;
-        if(s->waiting && s->waiting==code && (p || !n)) {
+        if(code!=0x37 && s->waiting && s->waiting==code && (p || !n)) {
             s->waiting=0;
             s->size=n;
             if(n && n<=sizeof(s->reply)) memcpy(s->reply,p,n);
@@ -272,7 +284,7 @@ static int allowed(const u8 *p,u32 n) {
             (x==1 && n==7 && p[2]<2) || (x==3 && n==5 && p[2]<2 && p[4]<60);
         case 0x74: return n==2 && x<=100;
         case 0x97: return n==2 && x==0;
-        case 0xa0: return n==3 && x<=1 && p[2]>=1 && p[2]<=15;
+        case 0xa0: return n==3 && (x==0 || (x==1 && p[2]==15));
         case 0x11: case 0xb8: return n==3;
         case 0xb9: return n==2 && x<4;
         default: return 0;
@@ -313,6 +325,7 @@ static u32 run(Service *s,u32 now) {
         r[33]=WORD(-0x51e0); r[34]=BYTE(-0x5234); r[35]=s->reconnectDeferrals;
         return 0;
     }
+    if(op==9 && !n)return wake_cmd(wake_area(s),now,arg,r);
     if(op==8 && arg<=2) {
         if(arg) {
             s->meter=0;
@@ -407,6 +420,7 @@ void debug_pump(void) {
     if(s->waiting && now-s->issued>=1500) s->waiting=0;
     u32 view=WORD(33892) ? link[0] : 0;
     if(view!=s->lastView) { s->lastView=view; event(s,now,1,view); }
+    wake_tick(wake_area(s),now,s->beats && now-s->heart<2700U && (s->peer&3)==3 && bridge_peer());
     if(!s->pending) return;
     u32 *q=s->in,*r=s->out;
     if(q[1]!=DIAG_BUILD_VALUE || !q[2] || checksum(q)!=q[63]) s->rejected++;

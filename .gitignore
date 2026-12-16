@@ -31,3 +31,18 @@ __pycache__/
 DitooMenu/deps/
 DitooMenu/vendor-firmware/
 DitooMenu/rollback/
+# Local setup and intermediate firmware outputs
+*.elf.*
+*.nvs
+*.bin
+!firmware/wroom/*.bin
+!firmware/s3/*.bin
+*.txt.key
+*.ima
+*.flac
+*.mp3
+*.raw
+*.csv.local
+sdkconfig
+sdkconfig.old
+managed_components/

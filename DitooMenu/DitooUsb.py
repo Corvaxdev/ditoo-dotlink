@@ -1,4 +1,4 @@
-"""Ditoo Pro 24020 + D2US 1.4.0 through 1.9.4, local Windows HID console. No network."""
+"""Ditoo Pro Hardware24 + D2US through 1.15.1, local Windows HID console."""
 import argparse, datetime, json, secrets, struct, sys, time, zlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
@@ -7,7 +7,7 @@ from flash_usb import APP_DESCRIPTOR, EXPECTED_SERIAL, ControlHid
 import hid
 
 MAGIC=0x53553244
-BUILDS={0x10400,0x10500,0x10600,0x10700,0x10800,0x10900,0x10901,0x10902,0x10903,0x10904}
+BUILDS={0x10400,0x10500,0x10600,0x10700,0x10800,0x10900,0x10901,0x10902,0x10903,0x10904,0x10905,0x10906,0x10a00,0x10b00,0x10c00,0x10c01,0x10d00,0x10e00,0x10e01,0x10e02,0x10f00,0x10f01}
 ACTIONS={'right':0,'left':1,'enter':2,'back':3,'exit':4,'menu':5}
 VIEWS=['closed','home','speaker','battery','test-pending','test-finished','microphone','mic-pending','mic-finished','calling','call-state']
 MENUS=['closed','main','dot','sound-test','stock-submenu','mic-test','call']
@@ -83,13 +83,18 @@ class Ditoo:
             hw['dot_volume_keys' if self.build>=0x10901 else 'dot_volume_steps']=r[32]
         if self.build>=0x10903:
             hw.update(bt_access=r[33],bt_reconnect_flags=r[34],dot_deferrals=r[35])
+        view='gpt' if self.build>=0x10905 else 'dot'
+        if view=='gpt':
+            hw['gpt_volume_keys']=hw.pop('dot_volume_keys')
+            hw['gpt_deferrals']=hw.pop('dot_deferrals')
+        hw[view]=label(VIEWS,r[12]&255)
         return dict(**hw,version='.'.join(str((self.build>>shift)&255) for shift in (16,8,0)),base=r[25],usb=f'{self.pid:04x}',tick_ms=r[5],debug_ms=r[6],
           free_heap=r[7],battery_level=r[8],battery_scale=7,usb_power=r[9],charge_input=r[10],
           battery_raw=r[11],charge_request=r[23],thermal_request=r[24],
-          dot=label(VIEWS,r[12]&255),ticket=r[12]>>16,esp_seen_ms=None if r[14]==0xffffffff else r[14],
+          ticket=r[12]>>16,esp_seen_ms=None if r[14]==0xffffffff else r[14],
           wifi=bool(flags&1) if r[14]<15000 else None,ntp=bool(flags&2) if r[14]<15000 else None,
           sound_result=(flags>>2)&3,sound_ticket=r[13]>>16,esp_exchanges=r[15],
-          menu=label(MENUS,r[16]),position=r[17],count=r[18],ticks_on_page=r[19],item=r[20],
+          menu=view if r[16]==2 else label(MENUS,r[16]),position=r[17],count=r[18],ticks_on_page=r[19],item=r[20],
           usb_requests=r[21],rejected=r[22])
     def hfp(self,action='read'):
         if self.build<0x10500: raise ValueError('HFP observation requires 1.5.0')
@@ -108,15 +113,15 @@ class Ditoo:
         self.cmd(4,ACTIONS[name])
         time.sleep(.24)
         return self.status()
-    def open_dot(self):
+    def open_gpt(self):
         if self.status()['menu']=='closed': self.key('menu')
         s=self.key('back')
-        if s['menu']!='main' or s['count']!=6 or s['position']!=0:
-            raise RuntimeError('Expected start of the six-item main menu')
-        s=self.key('left')
-        if s['menu']!='main' or s['item']!=30: raise RuntimeError('DOT not selected')
+        if s['menu']!='main' or s['count']!=(5 if self.build>=0x10b00 else 6) or s['position']!=0:
+            raise RuntimeError('Expected first item of the main menu')
+        if self.build<0x10905: s=self.key('left')
+        if s['menu']!='main' or s['item']!=30: raise RuntimeError('Call app not selected')
         s=self.key('enter')
-        if s['menu']!='dot': raise RuntimeError('DOT page not confirmed')
+        if s['menu'] not in ('gpt','dot'): raise RuntimeError('Call page not confirmed')
         return s
     def native(self,data,wait=False):
         r=self.cmd(5,data=data)
@@ -218,13 +223,61 @@ def execute(d,name,args):
         d.cmd(2,bounded(seconds,300))
         return d.status()
     d.arm()
+    if name=='wake':
+        if d.build<0x10a00: raise ValueError('Wake requires Ditoo 1.10.0 or later')
+        ops={'status':0,'on':1,'off':2,'space':4}
+        if d.build>=0x10b00:ops['log']=5
+        if len(args)>1 or (args and args[0] not in ops): raise ValueError('wake ['+'|'.join(ops)+']')
+        arg=ops[args[0]] if args else 0
+        r=d.cmd(9,arg)
+        out=dict(zip(('enabled','mode','blocks','frames','detections','openings','timeouts','tests',
+                      'bad_format','working_bytes'),r[7:17]))
+        if d.build>=0x10c00:
+            out['sent_frames']=r[17]
+            if arg in (3,6,7,8,9):
+                out['stimulus']={3:'denis',6:'dmitri',7:'zira',8:'ruslan',9:'service'}[arg]
+                if d.build>=0x10e01 and arg in (7,8):
+                    out['stimulus']='privetesp-xenia' if arg==7 else 'privetesp-irina'
+            if arg not in (4,5):
+                out.update(zip(('polls','overruns','noise','events','current_id','last_poll_ms'),r[23:29]))
+                if d.build>=0x10c01:
+                    out.update(zip(('denied','parts','busy','packet_bytes','part_bytes'),r[29:34]))
+                if d.build>=0x10d00:
+                    out.update(zip(('voice_requests','wake_stage','cancelled'),r[34:37]))
+                if d.build>=0x10e00:
+                    out.update(zip(('rearms','armed_at_ms'),r[37:39]))
+                if d.build>=0x10e01:
+                    out.update(zip(('hfp_released_at_ms','rearm_delay_ms'),r[39:41]))
+                if d.build>=0x10e02:
+                    out.update(zip(('top_id','top_priority','menu_priority'),r[41:44]))
+        else:
+            out['best_score']=r[17]-(1<<32) if r[17]>>31 else r[17]
+        if d.build>=0x10b00 and r[22]:
+            out.update(gallery_count=r[21],gallery_position=r[22])
+        if arg==5:
+            if r[18]>10:raise RuntimeError('Invalid event count')
+            events=[]
+            for i in range(r[18]):
+                t,ms,peak,flags=r[23+4*i:27+4*i]
+                score=((flags&255)^128)-128
+                events.append(dict(tick_ms=t,age_ms=(r[5]-t)&0xffffffff,duration_ms=ms,
+                    source='test' if flags&512 else 'mic',peak=peak&65535,mono=peak>>16,
+                    score=score,detected=bool(flags&256)))
+                if d.build>=0x10c00:
+                    del events[-1]['score']
+                    events[-1]['id']=flags>>10
+            out.update(event_count=r[20],events=events)
+            out['overruns' if d.build>=0x10c00 else 'threshold']=r[19]
+        if arg==4:
+            out.update(empty_above_app=hex(r[23]),empty_reserved=hex(r[24]),mapping_ok=r[25])
+        return out
     if name=='hfp':
         if len(args)>1 or (args and args[0] not in ('read','start','stop')):
             raise ValueError('hfp [read|start|stop]')
         result=d.hfp(*args)
         if args==['start']: d.own=False  # observation expires in 15s, debug lease in <=60s if acquired here
         return result
-    if name=='dot': return d.open_dot()
+    if name in ('gpt','dot'): return d.open_gpt()
     if name in ACTIONS: return d.key(name)
     if name=='trace': return d.trace()
     if name=='screen':
@@ -237,6 +290,8 @@ def execute(d,name,args):
         d.native(bytes([0x21,code]))
         return {'key':code,'sent':True}
     data,wait=command(name,args)
+    if d.build>=0x10b00 and data[:1]==b'\xa0' and (len(data)!=3 or (data[1] and data[2]!=15)):
+        raise ValueError('Only game 15 (Tank) is installed')
     reply=d.native(data,wait)
     out={'sent':data.hex(),'reply':reply.hex() or None}
     if name=='display' and len(reply)>=11: out.update(mode=reply[0],brightness=reply[10])
@@ -255,6 +310,8 @@ def source(name):
             d.arm()
             lease=d.own
             s=d.key('menu')
+            if d.build>=0x10905 and s['menu']=='main' and s['item']==30:
+                s=d.key('right')
             if s['menu']!='main' or s['item']!=0: raise RuntimeError('Not the music menu')
             s=d.key('enter')
             for item in [4,6,7]:
@@ -284,7 +341,7 @@ def source(name):
 def main():
     parser=argparse.ArgumentParser(description='Ditoo 24020 D2US. Short local sessions, read-only discovery.')
     parser.add_argument('action',nargs='?',default='status',choices=[
-      'status','watch','debug','hfp','trace','screen','dot','source',*ACTIONS,'volume','playback','display','brightness',
+      'status','watch','debug','hfp','wake','trace','screen','gpt','dot','source',*ACTIONS,'volume','playback','display','brightness',
       'clock','clock-msk','hour24','fahrenheit','hot','music','light','backlight','alarms','alarm','weather',
       'game','gamekey','score','timer','stopwatch','tool','sd','sdtrack','seek','sdmode','track','idle','packet'])
     parser.add_argument('args',nargs='*')

@@ -1,0 +1,8 @@
+# Retain the Waveshare partition map. Upload the application image only.
+# Name, Type, SubType, Offset, Size, Flags
+nvs,data,nvs,0x9000,0x17000,
+otadata,data,ota,0x20000,0x2000,
+app0,app,ota_0,0x30000,0x600000,
+app1,app,ota_1,0x630000,0x600000,
+assets,data,0x40,0xc30000,0x3c0000,
+coredump,data,coredump,0xff0000,0x10000,

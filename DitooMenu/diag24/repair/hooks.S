@@ -40,6 +40,39 @@ repair_clear_entry:
 .section .patch.clear,"ax"
     j repair_clear_entry
 
+/* Keep game 15. Use the existing invalid-ID path for all other requests.
+ * The switch hook is reached only after the current ID, keys and special
+ * commands have been handled. Return before closing the current game. */
+.section .patch.game_allowed,"ax"
+    beqc $r6, 15, .+0x16
+.section .patch.game_default,"ax"
+    movi55 $r6, 15
+.section .patch.game_switch,"ax"
+    j .+0x10
+.section .patch.hot_next,"ax"
+    jal limited_gallery
+.section .patch.hot_open,"ax"
+    jal limited_gallery
+
+/* Preserve the stock load for every row except the native menu (0x16).
+ * $r3 is overwritten by sethi immediately on return. */
+.section .patch.menu_priority,"ax"
+    jal wake_priority_entry
+.section .text.hooks,"ax"
+.global wake_priority_entry
+wake_priority_entry:
+    lhi $r8, [$r1 + 2]
+    movi $r3, 0x90
+    bne $r0, $r3, .Lpriority_done
+    smw.adm $r0, [$sp], $r5, 2
+    addi $sp, $sp, -4
+    jal wake_menu_priority
+    move $r8, $r0
+    addi $sp, $sp, 4
+    lmw.bim $r0, [$sp], $r5, 2
+.Lpriority_done:
+    ret
+
 /* Keep navigation in the original UI task. Only the root address changes. */
 .section .patch.back,"ax"
     la $r0, dot_root
@@ -54,9 +87,9 @@ repair_clear_entry:
 /* Reserve and clear a 16-byte volatile mailbox after the 0x310-byte
  * persistent display cache. This is allocated once, before the UI starts. */
 .section .patch.cache_size,"ax"
-    movi $r0, 0x1320
+    movi $r0, 0x3320
 .section .patch.cache_zero,"ax"
-    movi $r2, 0x1320
+    movi $r2, 0x3320
 
 /* Vendor HID input and output only. The updater uses a separate feature
  * report and never passes through these sites. */
@@ -109,3 +142,10 @@ native_command:
     jal observe_tx
 .section .patch.sco_tx_c,"ax"
     jal observe_tx
+
+/* Empty offset table. No lab voice samples in public builds. */
+.section .rodata.example,"a"
+.balign 4
+.global example
+example:
+.zero 24

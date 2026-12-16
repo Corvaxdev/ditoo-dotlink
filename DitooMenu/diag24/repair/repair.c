@@ -109,7 +109,20 @@ int repair_pump(void) {
     if(offset<total) {
         u32 count=total-offset;
         if(ctx[2]==0 && count>20) count=20; /* fits every valid BLE ATT MTU */
+#if DIAG_BUILD_VALUE >= 0x10c01U
+        /* Bound only D2WK audio writes. Keep the whole reply alive until
+         * the native SPP pump signals completion of its last fragment. */
+        int wake=ctx[2]==1 && q[1]==255 && q[2]==0x37 && rd16(q,0x10)>=168 &&
+                 rd32(ptr(q,8),0)==0x4b573244U;
+        if(wake && count>163)count=163;
+#endif
         u32 result=stock_send((u8 *)ptr(ctx,0x138)+offset,count,ctx[2]);
+#if DIAG_BUILD_VALUE >= 0x10c01U
+        if(wake){
+            extern void wake_sent(u32,u32,u32);
+            wake_sent(total,count,result);
+        }
+#endif
         if((ctx[2]==0 && result!=0) || (ctx[2]==1 && result!=1)) return 0;
         offset+=count; wr16(ctx,0x13c,offset);
         if(offset<total || ctx[2]==1) return 1;

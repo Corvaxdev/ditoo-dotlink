@@ -35,14 +35,23 @@ const Node dot_page[] = {
     END_NODE
 };
 const Node dot_root[] = {
-    { 0, 0x132, {0,3,1,0,4,10,10,0}, (const Node *)0x179968},
-    {12, 0x133, FALLBACK, 0},
-    { 1, 0x134, FALLBACK, (const Node *)0x179918},
-    { 3, 0x130, {0,3,4,0,4,10,10,0}, 0},
-    { 2, 0x131, {0,3,5,0,4,10,10,0}, (const Node *)0x179818},
     {30, 0x133, FALLBACK, dot_page},
+    { 0, 0x132, {0,3,1,0,4,10,10,0}, (const Node *)0x179968},
+    /* Skip the heart and the scoreboard. Reuse the stock suffixes and
+     * their native terminators, preserving action IDs, icons and styles. */
+    { 1, 0x134, FALLBACK, (const Node *)0x179928},
+    { 3, 0x130, {0,3,4,0,4,10,10,0}, 0},
+    { 2, 0x131, {0,3,5,0,4,10,10,0}, (const Node *)0x1798f8},
     END_NODE
 };
+
+/* Clamp only the player's local copy, on initial load and on advance.
+ * The native configuration and the files remain intact. */
+extern void stock_gallery(u16 *list);
+void limited_gallery(u16 *list) {
+    stock_gallery(list);
+    if (*list>2) *list=2;
+}
 
 
 typedef struct {
@@ -55,6 +64,37 @@ static Mailbox *mailbox(void) {
     u32 cache=*(volatile const u32 *)(0x2000d2f8U - 33660U);
     return cache ? (Mailbox *)(cache+0x310U) : (Mailbox *)0;
 }
+/* The gateway arms a call only after it has polled the ready home page.
+ * Require a new exchange after that page was rendered, and let the normal
+ * UI heartbeat logic consume it before entering the call page. */
+int dot_face_ready(u32 *initial) {
+    Mailbox *m=mailbox();
+    if(!m || (m->view&255)!=1)return 0;
+    u32 beat=m->peer;
+    if(!*initial){*initial=beat;return 0;}
+    return beat!=*initial && (beat&3)==3 && beat==m->seen && m->age<125;
+}
+/* Passive screens can carry the D2WK capability in the unused ticket.
+ * A result page becomes passive only after the bridge closes its ticket.
+ * Keep the real page number so the manual lever can still arm normally. */
+static int idle_page(u32 view,u32 peer) {
+    u32 page=view&255, result=(peer>>2)&3;
+    if(page<=3 || page==6)return 1;
+    return (page==5 || page==8 || page==10) && (result==1 || result==2) &&
+        (view>>16) && (view>>16)==(peer>>16);
+}
+int dot_wake_idle(void) {
+    Mailbox *m=mailbox();
+    return m && (!*(volatile const u32 *)(0x2000d2f8U-33892U) || idle_page(m->view,m->peer));
+}
+int dot_call_finished(void) {
+    Mailbox *m=mailbox();
+    if(!m)return 0;
+    u32 view=m->view, peer=m->peer;
+    /* Only the terminal success for this handset, never an in-call
+     * result (3), failed setup, a past ticket or the MIC test. */
+    return (view&255)==10 && (view>>16) && (view>>16)==(peer>>16) && ((peer>>2)&3)==1;
+}
 extern void stock_reply(u32 context, u32 opcode, const void *data, u32 size);
 void dot_exchange(u32 context, const u8 *data) {
     u32 reply[3]={0x52423244U, 0x00010300U, 0}; /* D2BR */
@@ -62,9 +102,9 @@ void dot_exchange(u32 context, const u8 *data) {
     if (m) {
         u32 seq=((u32)data[9]<<24)|((u32)data[8]<<16);
         m->peer=seq|((m->peer+256)&0xff00)|data[6]|(data[7]<<2);
-        /* A closed menu cannot trigger a test. Never dereference a transient
-         * menu pointer from the Bluetooth task. */
-        if (*(volatile const u32 *)(0x2000d2f8U-33892U)) reply[2]=m->view;
+        /* SPP sees an atomic snapshot, never a transient menu object. */
+        u32 v=*(volatile const u32 *)(0x2000d2f8U-33892U) ? m->view : 0;
+        reply[2]=idle_page(v,m->peer) ? 0x574b0000U|(v&255) : v;
     }
     stock_reply(context,0x37,reply,sizeof(reply));
 }
@@ -84,14 +124,15 @@ static const u8 tile[16][8] = {
     {0x00,0x01,0x11,0x66,0x66,0x60,0x00,0x00},
     {0x00,0x01,0x10,0x00,0x00,0x00,0x00,0x00},
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x02,0x22,0x00,0x02,0x22,0x00,0x22,0x22},
-    {0x02,0x00,0x20,0x20,0x00,0x20,0x02,0x20},
-    {0x02,0x00,0x20,0x20,0x00,0x20,0x02,0x20},
-    {0x02,0x00,0x20,0x20,0x00,0x20,0x02,0x20},
-    {0x02,0x22,0x00,0x02,0x22,0x00,0x02,0x20},
+    /* GPT, 5 rows, 16 columns. */
+    {0x02,0x22,0x00,0x22,0x20,0x02,0x22,0x22},
+    {0x20,0x00,0x00,0x20,0x02,0x00,0x02,0x00},
+    {0x20,0x22,0x20,0x22,0x20,0x00,0x02,0x00},
+    {0x20,0x00,0x20,0x20,0x00,0x00,0x02,0x00},
+    {0x02,0x22,0x00,0x20,0x00,0x00,0x02,0x00},
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
 };
-/* Top left is the DOT handset. Its colour follows the local call state
+/* Top left is the GPT handset. Its colour follows the local call state
  * even when the stock Bluetooth overlay is absent. */
 static const u8 status[16][8] = {
     {0x00,0x99,0x99,0x00,0x00,0x00,0x00,0x00},
@@ -209,7 +250,7 @@ void dot_present(u8 *frame) {
         }
         m->view=tag|page;
     }
-    if (!page && !(table==dot_root && index==5)) {
+    if (!page && !(table==dot_root && index==0)) {
         stock_present(frame);
         return;
     }
